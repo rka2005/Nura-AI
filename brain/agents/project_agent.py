@@ -96,6 +96,7 @@ class ProjectAgent(BaseAgent):
         terminal_allowed = bool(task.metadata.get("terminal_allowed", False))
 
         prefer_dedicated_gpu = bool(task.metadata.get("prefer_dedicated_gpu", True))
+        findings: List[Finding] = []
 
         # 1. Specific file testing workflow
         if target_file or task_type in ["file_test", "test_file"]:

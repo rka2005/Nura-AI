@@ -241,6 +241,8 @@ class TaskManager:
         with self._lock:
             return [t for t in self._tasks.values() if t.state in active_states]
 
+    get_active_tasks = list_active_tasks
+
     def list_all_tasks(self) -> List[Task]:
         with self._lock:
             return list(self._tasks.values())

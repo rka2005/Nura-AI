@@ -92,7 +92,20 @@ class IntentType:
     AGENT_ERROR_AUDIT = "AGENT_ERROR_AUDIT"
     AGENT_FULL_AUDIT_REPORT = "AGENT_FULL_AUDIT_REPORT"
 
+    # Creative Capabilities & Reliability Expansion
+    CREATIVE_IMAGE_GEN = "CREATIVE_IMAGE_GEN"
+    CREATIVE_IMAGE_EDIT = "CREATIVE_IMAGE_EDIT"
+    CREATIVE_MUSIC_GEN = "CREATIVE_MUSIC_GEN"
+    CREATIVE_VIDEO_ASSEMBLE = "CREATIVE_VIDEO_ASSEMBLE"
+    CREATIVE_DOCUMENT_GEN = "CREATIVE_DOCUMENT_GEN"
+    CREATIVE_PRESENTATION_GEN = "CREATIVE_PRESENTATION_GEN"
+    SYSTEM_RELIABILITY_DIAGNOSTICS = "SYSTEM_RELIABILITY_DIAGNOSTICS"
+    SYSTEM_AUDIT_REPORT = "SYSTEM_AUDIT_REPORT"
+    WEBSITE_ANALYSIS = "WEBSITE_ANALYSIS"
+    STOCK_MARKET_ANALYSIS = "STOCK_MARKET_ANALYSIS"
+
     CONVERSATION = "CONVERSATION"
+
 
 def _extract_whatsapp_details(query: str) -> Optional[Dict[str, Any]]:
     """
@@ -425,7 +438,7 @@ def route_intent(query: str) -> Tuple[str, Dict[str, Any]]:
         return IntentType.AGENT_COMPUTER_USE, {"goal": goal}
 
     # Multi-Agent Subsystem: Full Vulnerability & Error Audit with .doc Report Generation
-    has_doc_request = any(d in q for d in ['doc file', '.doc file', '.doc', 'doc report', 'report.doc', 'generate doc', 'create doc', 'word file', 'document file'])
+    has_doc_request = bool(re.search(r"\b(?:create|generate)\s+(?:a\s+)?\.?doc\s+(?:file|report)\b", q)) or any(d in q for d in ['doc file', '.doc file', '.doc report', 'report.doc', 'audit doc'])
     has_dual_audit = ('vulnerabilit' in q and ('error' in q or 'logging' in q or 'audit' in q))
 
     if has_doc_request or (has_dual_audit and any(r in q for r in ['report', 'doc', 'email', 'voice', 'generate', 'create'])):
@@ -757,9 +770,13 @@ def route_intent(query: str) -> Tuple[str, Dict[str, Any]]:
         is_screen_query = True
     elif (
         re.search(r"\b(?:what|tell me|can you tell me|read|summarize)\b.*\b(?:see|written|reading|screen|display)\b", q)
-        and not any(w in q for w in ["youtube", "google search", "wikipedia", "calculator", "weather", "volume", "brightness"])
+        and not any(w in q for w in ["youtube", "google search", "wikipedia", "calculator", "weather", "volume", "brightness", "security", "vulnerab", "website", "web site", "webpage"])
     ):
         is_screen_query = True
+
+    # Ensure website security and website analysis inquiries route to WEBSITE_ANALYSIS, not SCREEN_DESCRIBE
+    if is_screen_query and any(w in q for w in ["security", "vulnerab", "website", "web site", "webpage", "checkup codes", "website features"]):
+        is_screen_query = False
 
     if is_screen_query:
         if any(w in q for w in ['written', 'read', 'text', 'hair']):
@@ -963,6 +980,212 @@ def route_intent(query: str) -> Tuple[str, Dict[str, Any]]:
     if list_files_match and ('list' in q or 'show files' in q):
         target_f = (list_files_match.group(1) or "").strip()
         return IntentType.FILE_LIST, {"path": target_f}
+
+    # -------------------------------------------------------------------------
+    # Creative Capabilities & System Reliability Routing
+    # -------------------------------------------------------------------------
+    # 1. System Reliability Diagnostics & Audit Report
+    if any(p in q for p in [
+        'run system reliability diagnostics', 'reliability diagnostics',
+        'run reliability check', 'system reliability check', 'check system reliability',
+        'reliability health check', 'diagnose reliability subsystems', 'diagnose reliability',
+        'test reliability system'
+    ]):
+        return IntentType.SYSTEM_RELIABILITY_DIAGNOSTICS, {}
+
+    if any(p in q for p in [
+        'generate audit report', 'create audit report', 'system audit report',
+        'machine readable audit report', 'generate audit summary'
+    ]):
+        return IntentType.SYSTEM_AUDIT_REPORT, {}
+
+    # 2. Creative Capabilities: Music Generation & Lyrics
+    music_match = re.search(r"\b(?:compose|generate|synthesize|create)\s+(?:a\s+)?(?:song|music|lyrics|melody|instrumental|track)\b(?:\s+(?:about|on|for)\s+(.+))?", query, re.IGNORECASE)
+    if music_match and not any(w in q for w in ['play', 'youtube', 'listen', 'pause', 'resume', 'skip', 'stop', 'playa']):
+        topic = music_match.group(1).strip() if music_match.group(1) else "A journey through artificial intelligence"
+        is_lyrics = "lyrics" in q and not any(w in q for w in ["audio", "wav", "instrumental"])
+        return IntentType.CREATIVE_MUSIC_GEN, {"topic": topic, "mode": "lyrics" if is_lyrics else "full_composition"}
+
+    # 3. Creative Capabilities: Video Assembly from Images
+    video_match = re.search(r"\b(?:assemble|create|build|generate|make)\s+(?:a\s+)?video\b(?:\s+(?:from|with)\s+(.+))?", query, re.IGNORECASE)
+    if video_match and any(w in q for w in ['images', 'slides', 'photos', 'clips', 'frames']):
+        source = video_match.group(1).strip() if video_match.group(1) else ""
+        return IntentType.CREATIVE_VIDEO_ASSEMBLE, {"source": source}
+
+    # 4. Creative Capabilities: Image Generation & Editing
+    img_edit_match = re.search(r"\b(?:edit|resize|crop|watermark|enhance)\s+image\s+([^\s]+)", query, re.IGNORECASE)
+    if img_edit_match:
+        target_path = img_edit_match.group(1).strip()
+        op = "resize" if "resize" in q else ("crop" if "crop" in q else ("watermark" if "watermark" in q else "enhance"))
+        return IntentType.CREATIVE_IMAGE_EDIT, {"image_path": target_path, "operation": op}
+
+    img_gen_match = re.search(
+        r"\b(?:generate|create|make|design|draw|paint|render)\s+(?:an?\s+)?(?:image|picture|poster|banner|flyer|artwork|illustration|graphic|photo)\b(?:\s+(?:of|showing|depicting|for|with))?\s*(.+)",
+        query,
+        re.IGNORECASE
+    ) or re.search(r"\b(?:poster|image|picture)\s+of\s+(.+)", query, re.IGNORECASE)
+
+    if img_gen_match and not any(w in q for w in ['video', 'note', 'document', 'report', 'presentation', 'slide', 'song', 'music', 'analysis']):
+        raw_p = img_gen_match.group(1).strip()
+        cleaned_p = re.sub(r"^(?:of|showing|depicting|for|with)\s+", "", raw_p, flags=re.IGNORECASE).strip()
+        is_poster = any(w in q for w in ['poster', 'banner', 'flyer'])
+        art_type = "poster" if is_poster else "image"
+        return IntentType.CREATIVE_IMAGE_GEN, {"prompt": cleaned_p or raw_p, "artifact_type": art_type, "type": art_type}
+
+    # 5. Creative Capabilities: Presentation (.html / slide deck)
+    pres_match = re.search(r"\b(?:create|generate|make|build)\s+(?:a\s+)?(?:presentation|slide\s*deck|slides)\b(?:\s+(?:on|about|for)\s+(.+))?", query, re.IGNORECASE)
+    if pres_match:
+        topic = pres_match.group(1).strip() if pres_match.group(1) else "Neura AI Overview"
+        return IntentType.CREATIVE_PRESENTATION_GEN, {"topic": topic}
+
+    # 6. Creative Capabilities: Document / Report (.docx)
+    doc_match = re.search(r"\b(?:create|generate|write|make)\s+(?:a\s+)?(?:document|docx|word\s+doc(?:ument)?|formal\s+report)\b(?:\s+(?:on|about|for)\s+(.+))?", query, re.IGNORECASE)
+    if doc_match and not any(w in q for w in ['note', 'presentation', 'slide', 'video', 'song', 'music', 'image', 'picture']):
+        topic = doc_match.group(1).strip() if doc_match.group(1) else "General Report"
+        return IntentType.CREATIVE_DOCUMENT_GEN, {"topic": topic}
+
+    # 7. Website & Web Application Analysis, Feature Breakdown, and Security Intelligence Q&A
+    # "analyze this website", "analyze the website xxxxx and tell me the full details",
+    # "what the security issues you get", "what security issues did you find", "is this website secure",
+    # "tell me the features, usage, purpose and how it works", "how does this website work", "what is the purpose"
+    is_web_security_q = (
+        re.search(r"\b(?:what\s+(?:are\s+)?(?:the\s+)?security\s+(?:issues|flaws|risks|vulnerabilities|problems)\s+(?:you\s+)?(?:get|got|found|detected))\b", q)
+        or re.search(r"\b(?:what\s+security\s+(?:issues|flaws|risks|vulnerabilities|problems))\b", q)
+        or re.search(r"\b(?:check|inspect|verify|audit|examine|tell\s+me|show\s+me|what\s+are|what\s+about)\s+(?:the\s+)?security\s+(?:issues|flaws|status|checkup|report|vulnerabilities|score|problems)\b", q)
+        or re.search(r"\b(?:is\s+(?:this|that|the)\s+website\s+secure)\b", q)
+        or re.search(r"\bsecurity\s+(?:issues|flaws|vulnerabilities|checkup|status|risks)\s+(?:of|on|in|for)\s+(?:this|the|that|these)?\s*(?:website|site|webpage|page|portal)?\b", q)
+        or ("security issues" in q and any(w in q for w in ["website", "site", "page", "screen", "get", "got", "found", "you", "tell", "show", "check", "inspect"]))
+        or ("security" in q and any(w in q for w in ["issues", "flaws", "vulnerabilities", "checkup"]) and any(w in q for w in ["screen", "this website", "currently", "opened", "on my screen"]))
+    )
+
+    is_web_feature_q = (
+        any(p in q for p in [
+            "usage, purpose and how it works",
+            "purpose, usage and how it works",
+            "features, usage, purpose",
+            "usage, purpose and how it work",
+            "how does this website work",
+            "how does the website work",
+            "how do i use this website",
+            "how to use this website",
+            "what is the purpose of this website",
+            "purpose of this website",
+            "what does this website do",
+            "explain the features and how they work",
+            "features and how they work",
+            "usage and purpose of this website"
+        ])
+        or (any(w in q for w in ["usage", "purpose", "how it works"]) and any(w in q for w in ["website", "features", "site", "webpage"]))
+    )
+
+    is_web_analysis = (
+        is_web_security_q
+        or is_web_feature_q
+        or re.search(r"\b(?:analy[sz]e|inspect|audit|check|examine|review|investigate)\s+(?:me\s+)?(?:the\s+|this\s+|that\s+)?(?:full\s+)?(?:website|webpage|web\s+site|site|web\s+app|portal)\b", q)
+        or re.search(r"\b(?:website|webpage|site)\s+(?:analy[sz]is|audit|inspection|checkup|features|details|codes|processes)\b", q)
+        or (("website" in q or "site" in q or "webpage" in q) and any(w in q for w in ["features", "checkup", "full details", "processes", "inspect", "analy", "audit", "security", "usage", "purpose"]))
+        or (any(u in q for u in ["http://", "https://", "www."]) and any(w in q for w in ["analy", "inspect", "audit", "details", "features", "checkup", "security"]))
+        or ("checkup codes" in q and ("website" in q or "site" in q or "page" in q))
+        or re.search(r"\b(?:this|that|these)\s+website\s+(?:and\s+)?(?:tell\s+me|show\s+me|give\s+me|check)\b", q)
+    )
+    if is_web_analysis and not any(w in q for w in ['play song', 'play music', 'play video', 'search on wikipedia for', 'look up on wikipedia']):
+        # Normalize spoken domain syntax: e.g. "qshare dot io" -> "qshare.io", "qshareio dot vercel dot app" -> "qshareio.vercel.app"
+        norm_q = query
+        while re.search(r'([a-zA-Z0-9\-]+)\s+dot\s+([a-zA-Z0-9\-]+)', norm_q, re.IGNORECASE):
+            norm_q = re.sub(r'([a-zA-Z0-9\-]+)\s+dot\s+([a-zA-Z0-9\-]+)', r'\1.\2', norm_q, flags=re.IGNORECASE)
+        # Normalize spoken domain names without dot before popular TLDs (e.g. "qcr io" -> "qcr.io")
+        norm_q = re.sub(r'\b([a-zA-Z0-9\-]{2,})\s+(com|org|net|io|ai|dev|app|co|in|xyz|tech|store|online|site)\b', r'\1.\2', norm_q, flags=re.IGNORECASE)
+
+        url_match = re.search(r"https?://[^\s,'\"<>]+", norm_q, re.IGNORECASE)
+        www_match = re.search(r"\bwww\.[a-zA-Z0-9\-\.]+\.[a-zA-Z]{2,}(?::\d+)?(?:/[^\s,'\"<>]*)?", norm_q, re.IGNORECASE)
+        domain_match = re.search(r"\b((?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}(?::\d+)?(?:/[^\s,'\"<>]*)?)\b", norm_q, re.IGNORECASE)
+        
+        target_val = None
+        if url_match:
+            target_val = url_match.group(0).rstrip(".,;:!?'\")")
+        elif www_match:
+            target_val = www_match.group(0).rstrip(".,;:!?'\")")
+        elif domain_match and not domain_match.group(0).lower().endswith((".py", ".json", ".js", ".ts", ".html", ".css", ".md", ".txt", ".exe", ".log")):
+            target_val = domain_match.group(0).rstrip(".,;:!?'\")")
+
+        is_qa_mode = False
+        q_type = None
+        if is_web_security_q:
+            is_qa_mode = True
+            q_type = "security_issues"
+        elif is_web_feature_q:
+            is_qa_mode = True
+            q_type = "features_deep_dive"
+        elif any(p in q for p in ["tell me the features", "what are the features", "features of this website", "what features did you find"]):
+            is_qa_mode = True
+            q_type = "features_deep_dive"
+
+        is_screen_query = any(k in q for k in [
+            "on my screen", "on screen", "in my screen", "in screen",
+            "currently on", "current website", "active website",
+            "this website", "this site", "the website", "these website",
+            "opened", "currently opened", "open website", "page on screen"
+        ])
+
+        return IntentType.WEBSITE_ANALYSIS, {
+            "target": target_val or "this website",
+            "query": query.strip(),
+            "is_qa": is_qa_mode,
+            "question_type": q_type,
+            "from_screen": is_screen_query
+        }
+
+    # 8. Live Stock Market Analysis & Financial Intelligence
+    # "provide the live stock report of Apple", "tell me the live stock of reliance",
+    # "analyze the live stock of TCS", "analyze the live stock", "live stock report",
+    # "tell me the live stock", "how is the stock of Tesla doing", "check stock price of Google"
+    is_stock_query = (
+        re.search(r"\b(?:provide|give|show|tell\s+me|get)\s+(?:the\s+)?(?:li+ve\s+)?stock\s+(?:report|analysis|price|quote|update)?\b", q)
+        or re.search(r"\b(?:analy[sz]e|check|inspect|examine)\s+(?:the\s+)?(?:li+ve\s+)?stock\b", q)
+        or re.search(r"\b(?:li+ve\s+stock\s+report|li+ve\s+stock\s+analysis|li+ve\s+stock|li+ve\s+stocks)\b", q)
+        or re.search(r"\b(?:stock\s+price|stock\s+report|stock\s+market\s+analysis|stock\s+analysis)\b", q)
+        or re.search(r"\b(?:how\s+is\s+the\s+stock\s+of|how\s+is\s+stock\s+of|share\s+price\s+of)\b", q)
+        or ("stock" in q and any(w in q for w in ["live", "livve", "market", "report", "price", "analyze", "analyse", "quote", "share"]))
+    )
+    if is_stock_query and not any(w in q for w in ['chicken stock', 'vegetable stock', 'beef stock', 'in stock', 'out of stock', 'stock image', 'stock photo', 'stock video']):
+        # Extract company name if specified
+        company_val = None
+        stop_words = {
+            "", "the", "a", "an", "this", "that", "live", "livve", "my", "our",
+            "current", "all", "market", "stock", "stocks", "live stock", "company",
+            "top 2", "top 2 companies", "top companies"
+        }
+
+        # Pattern 1: "... of <company> [today|live|now|please]"
+        m_of = re.search(r"\b(?:stock\s+(?:report|analysis|price|quote|update)?\s+(?:of|for)|stock\s+of|stock\s+for|price\s+of|shares?\s+of)\s+([a-zA-Z0-9\.\-\s]+?)(?:\s+(?:today|live|livve|now|please|market|shares?|stock))?$", query, re.IGNORECASE)
+        if m_of:
+            cand = m_of.group(1).strip()
+            cand_clean = re.sub(r"^(?:the\s+|a\s+|an\s+)", "", cand, flags=re.IGNORECASE).strip()
+            if cand_clean.lower() not in stop_words:
+                company_val = cand_clean
+
+        # Pattern 2: "analyze <company> stock"
+        if not company_val:
+            m_comp_stock = re.search(r"\b(?:analy[sz]e|check|inspect)\s+([a-zA-Z0-9\.\-\s]+?)\s+(?:li+ve\s+)?stocks?\b", query, re.IGNORECASE)
+            if m_comp_stock:
+                cand = m_comp_stock.group(1).strip()
+                cand_clean = re.sub(r"^(?:the\s+|a\s+|an\s+)", "", cand, flags=re.IGNORECASE).strip()
+                if cand_clean.lower() not in stop_words:
+                    company_val = cand_clean
+
+        # Pattern 3: direct company name if known ticker or company alias
+        if not company_val:
+            known_tickers = ["apple", "aapl", "microsoft", "msft", "google", "googl", "alphabet", "nvidia", "nvda", "tesla", "tsla", "amazon", "amzn", "meta", "netflix", "reliance", "ril", "tcs", "hdfc", "infosys", "infy", "tata motors", "icici", "sbi", "airtel", "itc"]
+            for kt in known_tickers:
+                if re.search(rf"\b{kt}\b", q):
+                    company_val = kt
+                    break
+
+        return IntentType.STOCK_MARKET_ANALYSIS, {
+            "company": company_val,
+            "query": query.strip()
+        }
+
 
     # System Audibility & Microphone/Speaker Hardware Check
     # "can you hear me", "am i audible", "are you able to hear me", "can you hear my voice", "check microphone", etc.

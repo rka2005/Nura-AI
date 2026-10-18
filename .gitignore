@@ -24,3 +24,7 @@ audit_reports/
 alerts.json
 notifications.json
 sent_emails/
+
+*.json
+audio/
+video/
