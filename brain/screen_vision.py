@@ -84,7 +84,7 @@ GOOGLE_TABS = [
 ]
 
 YOUTUBE_CHIPS = [
-    "all", "music", "podcasts", "mixes", "live", "gaming", "news",
+    "all", "music", "podcasts", "mixes", "mix", "live", "gaming", "news",
     "bengali cinema", "dramedy", "recently uploaded", "watched",
     "new to you", "playlists", "bengali", "hindi", "cinema", "action-adventure"
 ]
@@ -93,6 +93,22 @@ YOUTUBE_NAV_TABS = [
     "home", "shorts", "subscriptions", "you", "library", "history",
     "your videos", "watch later", "liked videos", "trending", "explore"
 ]
+
+YOUTUBE_UI_NOISE = {
+    'create', '+ create', '+create', 'notifications', 'sign in', 'sign-in', 'profile', 'search',
+    'search with your voice', 'voice search', 'skip navigation',
+    'home', 'shorts', 'subscriptions', 'you', 'library', 'history', 'your videos',
+    'watch later', 'liked videos', 'explore', 'trending', 'music', 'gaming', 'news', 'podcasts',
+    'settings', 'report history', 'help', 'send feedback', 'guide', 'menu',
+    'all', 'mixes', 'live', 'playlists', 'filters', 'search filters'
+}
+
+GOOGLE_UI_NOISE = {
+    'google', 'all', 'images', 'videos', 'news', 'shopping', 'maps', 'books',
+    'finance', 'search', 'tools', 'safe search', 'settings', 'sign in',
+    'quick settings', 'privacy', 'terms', 'advertising', 'business', 'how search works',
+    'next', 'previous', 'more results', 'people also ask', 'people also search for', 'feedback'
+}
 
 
 class ScreenVision:
@@ -672,7 +688,7 @@ class ScreenVision:
         Extracts ordinal index (1, 2, 3...), category, and topic/tab keyword.
         Supported Categories:
             - 'search_bar': Search input field on Google / YouTube
-            - 'tab': Navigation / filter tab (AI Mode, Images, Videos, Music, Shorts, etc.)
+            - 'tab': Navigation / filter tab (AI Mode, Images, Videos, Music, Mixes, Shorts, etc.)
             - 'link': Clickable title / headline of a result or webpage
             - 'description': Snippet / summary description text under a link
             - 'video': Video card or title
@@ -683,7 +699,7 @@ class ScreenVision:
         """
         desc = target_description.strip().lower()
 
-        # 1. Detect Ordinal
+        # 1. Detect Ordinal (default to 1 for "any", "a", "an", "the")
         target_idx = None
         ord_pattern = r"\b(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|top|\d+)\b"
         ord_match = re.search(ord_pattern, desc)
@@ -692,50 +708,62 @@ class ScreenVision:
             target_idx = ORDINAL_MAP.get(tok)
             if target_idx is None and tok.isdigit():
                 target_idx = int(tok)
+        elif any(re.search(rf"\b{w}\b", desc) for w in ["any", "a", "an", "the", "some"]):
+            target_idx = 1
 
-        # 2. Detect Category
+        # 2. Detect Category & Special Types
         category = "all"
         known_tab_names = [
             "ai mode", "short videos", "images", "videos", "news", "forums",
             "shopping", "maps", "books", "finance", "tools", "music",
-            "shorts", "subscriptions", "library", "all"
+            "shorts", "subscriptions", "library", "all", "mixes", "mix",
+            "live", "podcasts", "gaming", "playlists"
         ]
+
+        is_mix_explicit = any(re.search(rf"\b{w}\b", desc) for w in ["mix", "mixes"])
 
         if any(w in desc for w in ["search bar", "search box", "search field", "search input", "search text box"]):
             category = "search_bar"
         elif any(w in desc for w in ["link description", "result description", "video description", "description", "snippet"]):
             category = "description"
-        elif "tab" in desc or "tabs" in desc or "filter chip" in desc:
-            category = "tab"
         elif any(f"{t} tab" in desc or f"tab {t}" in desc for t in known_tab_names):
             category = "tab"
+        elif ("tab" in desc or "tabs" in desc or "filter chip" in desc) and not ("link" in desc or "result" in desc):
+            category = "tab"
+        elif is_mix_explicit:
+            category = "song"
         elif any(w in desc for w in ["video", "videos"]):
             category = "video"
         elif any(w in desc for w in ["song", "songs", "music", "track"]):
             category = "song"
         elif any(w in desc for w in ["search result", "search results", "result", "results"]):
             category = "result"
-        elif any(w in desc for w in ["link", "links", "headline"]):
+        elif any(w in desc for w in ["link", "links", "headline", "website", "webpage", "web page", "site"]):
             category = "link"
+        elif "tab" in desc:
+            category = "tab"
         elif any(w in desc for w in ["button", "btn"]):
             category = "button"
 
         # 3. Detect Keyword / Specific Sub-Target
         keyword = None
 
-        if category == "tab":
+        if is_mix_explicit and category in ("song", "video"):
+            keyword = "mix"
+
+        elif category == "tab":
             clean_tab = re.sub(
-                r"\b(open|play|click|select|choose|go\s+to|switch\s+to|the|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|tab|tabs|filter|chip|button|one|item)\b",
+                r"\b(open|play|click|select|choose|go\s+to|switch\s+to|the|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|tab|tabs|filter|chip|button|one|item|any|on|in|at)\b",
                 "",
                 desc
             ).strip()
-            if clean_tab:
+            clean_tab = re.sub(r"\s+", " ", clean_tab).strip()
+            for t in known_tab_names:
+                if t in desc:
+                    keyword = t
+                    break
+            if not keyword and clean_tab and len(clean_tab) > 1:
                 keyword = clean_tab
-            else:
-                for t in known_tab_names:
-                    if t in desc:
-                        keyword = t
-                        break
 
         elif category == "search_bar":
             keyword = None
@@ -744,9 +772,9 @@ class ScreenVision:
             kw_match = re.search(r"(?:about|called|named|with|for)\s+([a-zA-Z0-9\s]+)", desc)
             if kw_match:
                 keyword = kw_match.group(1).strip()
-            else:
+            elif not keyword:
                 clean = re.sub(
-                    r"\b(open|play|click|select|choose|go\s+to|switch\s+to|the|this|a|an|any|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|video|videos|song|songs|link|links|result|results|google|search|description|snippet|summary|one|item|on|in|from|at|browser|web|website|webpage|page|screen|window|desktop|active|current)\b",
+                    r"\b(open|play|click|select|choose|go\s+to|switch\s+to|the|this|a|an|any|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|video|videos|song|songs|link|links|tab|tabs|result|results|google|youtube|search|description|snippet|summary|one|item|on|in|from|at|browser|web|website|webpage|page|screen|window|desktop|active|current|mix|mixes)\b",
                     "",
                     desc
                 ).strip()
@@ -760,7 +788,7 @@ class ScreenVision:
                 keyword = kw_match.group(1).strip()
             else:
                 clean = re.sub(
-                    r"\b(open|play|click|select|choose|go\s+to|switch\s+to|the|this|a|an|any|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|video|videos|song|songs|link|links|result|results|google|search|description|snippet|summary|one|item|on|in|from|at|browser|web|website|webpage|page|screen|window|desktop|active|current)\b",
+                    r"\b(open|play|click|select|choose|go\s+to|switch\s+to|the|this|a|an|any|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|video|videos|song|songs|link|links|tab|tabs|result|results|google|youtube|search|description|snippet|summary|one|item|on|in|from|at|browser|web|website|webpage|page|screen|window|desktop|active|current|mix|mixes)\b",
                     "",
                     desc
                 ).strip()
@@ -769,6 +797,7 @@ class ScreenVision:
                     keyword = clean
 
         return target_idx, category, keyword
+
 
     # ================================================================
     #  CARD-BASED CLUSTERING HELPERS
@@ -837,7 +866,9 @@ class ScreenVision:
         nav_markers = {
             'all', 'images', 'videos', 'news', 'shopping', 'forums',
             'tools', 'more', 'feedback', 'settings', 'sign in', 'about',
-            'home', 'trending', 'shorts', 'subscriptions', 'library', 'history'
+            'home', 'trending', 'shorts', 'subscriptions', 'library', 'history',
+            'create', '+ create', '+create', 'notifications', 'search', 'skip navigation',
+            'you', 'your videos', 'watch later', 'liked videos', 'explore', 'menu', 'guide'
         }
         header_patterns = [
             r'^people\s+also',
@@ -849,7 +880,6 @@ class ScreenVision:
             r'^recommended\b',
             r'^now\s*playing\b',
             r'^playlist\b',
-            r'^mix\s*[-–]',
         ]
 
         desc_patterns = [
@@ -928,6 +958,10 @@ class ScreenVision:
             if context_type == "video" and word_count <= 2 and h < max_h_in_card:
                 score -= 15.0
 
+            # 9. Playable Mix boost for video cards
+            if context_type == "video" and "mix" in text_lower:
+                score += 25.0
+
             candidates.append((item, score))
 
         if candidates:
@@ -976,33 +1010,36 @@ class ScreenVision:
               f"Category={category}, Index={target_idx}, Keyword={keyword}")
 
         # ── Proportional thresholds (in logical coordinates) ──
-        # Top: browser chrome / tabs / address bar ≈ top 14 %
-        top_cutoff = int(screen_h * 0.14)
-        # Bottom: Windows taskbar ≈ bottom 5 %
-        bottom_cutoff = int(screen_h * 0.95)
-        # Left: sidebar / navigation drawer ≈ left 10 %
-        left_cutoff = int(screen_w * 0.10)
-        # Right: keep main content column ≈ left 65 %
-        right_cutoff = int(screen_w * 0.65)
-        # Card gap: vertical gap between distinct content cards ≈ 3.5 % of height
-        card_gap = int(screen_h * 0.035)
+        win_title_l = (self.current_screen_context.get("window_title", "") if self.current_screen_context else "").lower()
+        is_yt = "youtube" in win_title_l or (self.current_screen_context and self.current_screen_context.get("page_type") == "youtube")
+
+        if is_yt:
+            # YouTube video grid starts below header and filter chips (≈ 16.5 % of height)
+            top_cutoff = int(screen_h * 0.165)
+            bottom_cutoff = int(screen_h * 0.95)
+            left_cutoff = int(screen_w * 0.12)
+            right_cutoff = int(screen_w * 0.95)
+            card_gap = int(screen_h * 0.015)
+        else:
+            top_cutoff = int(screen_h * 0.14)
+            bottom_cutoff = int(screen_h * 0.95)
+            left_cutoff = int(screen_w * 0.08)
+            right_cutoff = int(screen_w * 0.72)
+            card_gap = int(screen_h * 0.035)
 
         # Special: does user want something in the chrome area?
         asking_for_chrome = any(k in target_description.lower() for k in
                                 ["tab", "address", "url", "menu", "title bar", "taskbar", "clock"])
 
-        # Common noise terms to exclude
-        nav_noise = {'all', 'images', 'videos', 'news', 'shopping', 'forums',
-                     'tools', 'more', 'settings', 'sign in', 'about', 'feedback'}
+        # Comprehensive noise terms to exclude from main content targeting
+        nav_noise = YOUTUBE_UI_NOISE | GOOGLE_UI_NOISE | {'all', 'images', 'videos', 'news', 'shopping', 'forums',
+                                                          'tools', 'more', 'settings', 'sign in', 'about', 'feedback'}
         system_noise = ['.py', '.json', '.md', 'powershell', 'terminal', 'venv', '__pycache__']
 
         # =============================================================
         # 1. SEARCH BAR  (Google, YouTube, etc.)
         # =============================================================
         if category == "search_bar":
-            win_title_l = (self.current_screen_context.get("window_title", "") if self.current_screen_context else "").lower()
-            is_yt = "youtube" in win_title_l
-
             sb_candidates = [e for e in screen_elements if e.get("semantic_type") == "search_bar"]
             if not sb_candidates:
                 sb_y_min = int(screen_h * 0.03) if is_yt else int(screen_h * 0.06)
@@ -1053,14 +1090,18 @@ class ScreenVision:
                 tab_bot = int(screen_h * 0.18)
                 for e in screen_elements:
                     cx, cy = e["center"]
+                    txt_l = e["text"].lower().strip()
                     if tab_top <= cy <= tab_bot and e.get("width", 0) < screen_w * 0.25:
                         tab_candidates.append(e)
+                    elif any(c in txt_l for c in ["all", "music", "mix", "mixes", "live", "shorts", "images", "videos"]):
+                        if cy <= int(screen_h * 0.20):
+                            tab_candidates.append(e)
 
             if not tab_candidates:
                 print("[Screen Vision] No tab candidates found.")
                 return None
 
-            # Keyword match (e.g. "images", "videos", "all", "short videos", "news", "music", "shorts", "tools")
+            # Keyword match (e.g. "images", "videos", "all", "short videos", "news", "music", "shorts", "tools", "mix", "mixes")
             if keyword:
                 kw_l = keyword.lower().strip()
                 scored_tabs = []
@@ -1083,7 +1124,7 @@ class ScreenVision:
                     return chosen
 
             # Ordinal match: sort horizontally (left-to-right)
-            tab_candidates.sort(key=lambda e: (e["center"][1] // int(screen_h * 0.03), e["center"][0]))
+            tab_candidates.sort(key=lambda e: (e["center"][1] // max(1, int(screen_h * 0.03)), e["center"][0]))
             idx = (target_idx or 1) - 1
             idx = min(max(0, idx), len(tab_candidates) - 1)
             chosen = tab_candidates[idx]
@@ -1094,40 +1135,44 @@ class ScreenVision:
         # 3. LINKS & SEARCH RESULTS  (Clickable titles only)
         # =============================================================
         if category in ("link", "result") or "search result" in target_description.lower():
-            content = self._filter_content_area(
-                screen_elements, top_cutoff, bottom_cutoff,
-                left_cutoff, right_cutoff, nav_noise, system_noise
-            )
-            if not content:
-                print("[Screen Vision] No link/result candidates found.")
-                return None
+            if is_yt:
+                # On YouTube, video cards are the primary clickable link results
+                category = "video"
+            else:
+                content = self._filter_content_area(
+                    screen_elements, top_cutoff, bottom_cutoff,
+                    left_cutoff, right_cutoff, nav_noise, system_noise
+                )
+                if not content:
+                    print("[Screen Vision] No link/result candidates found.")
+                    return None
 
-            cards = self._cluster_into_cards(content, card_gap)
-            self._log_cards(cards, "Link/Result")
+                cards = self._cluster_into_cards(content, card_gap)
+                self._log_cards(cards, "Link/Result")
 
-            result_entries = []
-            for c in cards:
-                title_elem = next((e for e in c if e.get("semantic_type") in ("link_title", "video_title")), None)
-                if not title_elem:
-                    title_elem = self._pick_card_title(c, "result")
-                    title_elem["semantic_type"] = "link_title"
-                    title_elem["type"] = "link"
-                result_entries.append(title_elem)
+                result_entries = []
+                for c in cards:
+                    title_elem = next((e for e in c if e.get("semantic_type") in ("link_title", "video_title")), None)
+                    if not title_elem:
+                        title_elem = self._pick_card_title(c, "result")
+                        title_elem["semantic_type"] = "link_title"
+                        title_elem["type"] = "link"
+                    result_entries.append(title_elem)
 
-            if result_entries:
-                if keyword:
-                    kw_l = keyword.lower()
-                    matched = [e for e in result_entries if kw_l in e["text"].lower()]
-                    if matched:
-                        chosen = matched[0]
-                        print(f"[Screen Vision] -> Link about '{keyword}': '{chosen['text'][:60]}' @ center={chosen['center']}")
-                        return chosen
+                if result_entries:
+                    if keyword:
+                        kw_l = keyword.lower()
+                        matched = [e for e in result_entries if kw_l in e["text"].lower()]
+                        if matched:
+                            chosen = matched[0]
+                            print(f"[Screen Vision] -> Link about '{keyword}': '{chosen['text'][:60]}' @ center={chosen['center']}")
+                            return chosen
 
-                idx = (target_idx or 1) - 1
-                idx = min(max(0, idx), len(result_entries) - 1)
-                chosen = result_entries[idx]
-                print(f"[Screen Vision] -> Link/Result #{idx+1}: '{chosen['text'][:60]}' @ center={chosen['center']}")
-                return chosen
+                    idx = (target_idx or 1) - 1
+                    idx = min(max(0, idx), len(result_entries) - 1)
+                    chosen = result_entries[idx]
+                    print(f"[Screen Vision] -> Link/Result #{idx+1}: '{chosen['text'][:60]}' @ center={chosen['center']}")
+                    return chosen
 
         # =============================================================
         # 4. LINK DESCRIPTIONS  (Snippet & summary text under links)
@@ -1165,10 +1210,7 @@ class ScreenVision:
         # 5. VIDEOS & SONGS  (YouTube, music sites)
         # =============================================================
         if category in ("video", "song"):
-            win_title_l = (self.current_screen_context.get("window_title", "") if self.current_screen_context else "").lower()
-            is_yt = "youtube" in win_title_l
-
-            yt_right_cutoff = int(screen_w * 0.92) if is_yt else right_cutoff
+            yt_right_cutoff = int(screen_w * 0.95) if is_yt else right_cutoff
             yt_card_gap = int(screen_h * 0.015) if is_yt else card_gap
 
             header_skip = ['music of', 'best of', 'top ', 'popular', 'trending',
@@ -1179,13 +1221,18 @@ class ScreenVision:
             for e in screen_elements:
                 cx, cy = e["center"]
                 txt = e["text"]
-                txt_l = txt.lower()
+                txt_l = txt.lower().strip()
 
                 if cy < top_cutoff or cy > bottom_cutoff:
                     continue
                 if cx < left_cutoff or cx > yt_right_cutoff:
                     continue
-                if txt_l.strip() in nav_noise:
+                # Explicitly discard navigation, header, and UI buttons like '+ Create'
+                if txt_l in nav_noise or txt_l in YOUTUBE_UI_NOISE:
+                    continue
+                if txt_l.startswith('+ create') or txt_l.startswith('create') or txt_l.startswith('+create'):
+                    continue
+                if e.get("semantic_type") in ("search_bar", "tab"):
                     continue
                 if any(k in txt_l for k in system_noise):
                     continue
@@ -1201,11 +1248,40 @@ class ScreenVision:
                 elif bool(re.search(r"\b\d+:\d{2}\b", txt)):
                     content.append(e)
 
+            # Special support for "any mix" or "mix": prioritize mix video titles or filter chip
+            if keyword == "mix" or "mix" in target_description.lower():
+                mix_candidates = [
+                    e for e in content
+                    if "mix" in e["text"].lower() and len(e["text"].split()) >= 2
+                ]
+                if mix_candidates:
+                    mix_cards = self._cluster_into_cards(mix_candidates, yt_card_gap)
+                    mix_entries = [self._pick_card_title(c, "video") for c in mix_cards]
+                    idx = (target_idx or 1) - 1
+                    idx = min(idx, len(mix_entries) - 1)
+                    chosen = mix_entries[idx]
+                    print(f"[Screen Vision] -> Mix Song #{idx+1}: '{chosen['text'][:60]}' @ center={chosen['center']}")
+                    return chosen
+
+                # Fallback: check for "Mixes" filter chip at the top
+                for e in screen_elements:
+                    t_lower = e["text"].lower().strip()
+                    if ("mix" in t_lower or "mixes" in t_lower) and e["center"][1] <= int(screen_h * 0.20):
+                        print(f"[Screen Vision] -> Mixes Filter Chip: '{e['text']}' @ center={e['center']}")
+                        return e
+
             if content:
                 cards = self._cluster_into_cards(content, yt_card_gap)
                 self._log_cards(cards, category.capitalize())
 
                 media_entries = [self._pick_card_title(c, "video") for c in cards]
+
+                # Filter out any non-title entry that accidentally slipped through
+                media_entries = [
+                    m for m in media_entries
+                    if m.get("text", "").lower().strip() not in nav_noise
+                    and not m.get("text", "").lower().strip().startswith('+ create')
+                ]
 
                 if media_entries:
                     idx = (target_idx or 1) - 1
@@ -1214,6 +1290,7 @@ class ScreenVision:
                     print(f"[Screen Vision] -> {category.capitalize()} #{idx+1}: "
                           f"'{chosen['text'][:60]}' @ center={chosen['center']}")
                     return chosen
+
 
         # =============================================================
         # 6. GENERAL FLOW  (keyword / button / any element)
@@ -1310,10 +1387,39 @@ class ScreenVision:
     #  MOUSE / KEYBOARD ACTIONS
     # ================================================================
 
+    def _move_and_verify_cursor(self, target_x: int, target_y: int, label: str = "") -> Tuple[int, int]:
+        """
+        Moves the cursor smoothly to the target position, checks movement,
+        reverifies the actual cursor position, and applies corrective nudges
+        if needed to ensure pinpoint accuracy before clicking.
+        """
+        screen_w, screen_h = pyautogui.size()
+        tx = max(5, min(screen_w - 5, int(target_x)))
+        ty = max(5, min(screen_h - 5, int(target_y)))
+
+        # 1. Smooth movement to target
+        pyautogui.moveTo(tx, ty, duration=0.22)
+        time.sleep(0.06)
+
+        # 2. Check and reverify cursor position
+        actual_x, actual_y = pyautogui.position()
+        dist_err = ((actual_x - tx) ** 2 + (actual_y - ty) ** 2) ** 0.5
+
+        # 3. Corrective repositioning if cursor position deviated
+        if dist_err > 6.0:
+            pyautogui.moveTo(tx, ty, duration=0.08)
+            time.sleep(0.04)
+            actual_x, actual_y = pyautogui.position()
+            dist_err = ((actual_x - tx) ** 2 + (actual_y - ty) ** 2) ** 0.5
+
+        print(f"[Screen Vision] Verified cursor position at ({actual_x}, {actual_y}) "
+              f"for '{label}' (target=({tx}, {ty}), delta={dist_err:.1f}px).")
+        return actual_x, actual_y
+
     def click_target(self, target: Dict[str, Any]) -> Tuple[bool, str]:
         """
         Safely moves mouse and clicks the target element's center.
-        Center coordinates are already in LOGICAL (mouse) space.
+        Reverifies cursor coordinates before clicking.
         Adheres to SCREEN_VISION_TEST_MODE.
         """
         if not target:
@@ -1327,22 +1433,21 @@ class ScreenVision:
             return False, f"Target '{text}' detected with low confidence ({conf:.2f}). Clarify target to avoid misclicks."
 
         if self.test_mode:
-            print(f"[Screen Vision] TEST MODE -> Moving cursor to '{text}' at ({cx}, {cy}) without clicking.")
-            pyautogui.moveTo(cx, cy, duration=0.25)
-            return True, f"[Test Mode] Located '{text}' at ({cx}, {cy}). Mouse cursor positioned without clicking."
+            vx, vy = self._move_and_verify_cursor(cx, cy, label=text)
+            return True, f"[Test Mode] Located and verified cursor on '{text}' at ({vx}, {vy})."
 
-        print(f"[Screen Vision] Executing click on '{text}' at ({cx}, {cy}).")
-        pyautogui.moveTo(cx, cy, duration=0.2)
-        time.sleep(0.06)
+        print(f"[Screen Vision] Moving cursor to '{text}' at ({cx}, {cy}) and reverifying position before click.")
+        vx, vy = self._move_and_verify_cursor(cx, cy, label=text)
+        time.sleep(0.08)
         pyautogui.click()
-        time.sleep(0.3)
+        time.sleep(0.25)
 
         # Invalidate cached screen context after click
         self.current_screen_context = None
-        return True, f"Successfully clicked '{text}' on screen."
+        return True, f"Successfully clicked '{text}' on screen at ({vx}, {vy})."
 
     def double_click_target(self, target: Dict[str, Any]) -> Tuple[bool, str]:
-        """Double clicks the target element."""
+        """Double clicks the target element with verified cursor position."""
         if not target:
             return False, "Target element not found."
 
@@ -1350,26 +1455,27 @@ class ScreenVision:
         text = target.get("text", "")
 
         if self.test_mode:
-            pyautogui.moveTo(cx, cy, duration=0.25)
-            return True, f"[Test Mode] Located '{text}' for double click at ({cx}, {cy})."
+            vx, vy = self._move_and_verify_cursor(cx, cy, label=text)
+            return True, f"[Test Mode] Located and verified cursor for double click at ({vx}, {vy})."
 
-        pyautogui.moveTo(cx, cy, duration=0.2)
-        time.sleep(0.06)
+        vx, vy = self._move_and_verify_cursor(cx, cy, label=text)
+        time.sleep(0.08)
         pyautogui.doubleClick()
         self.current_screen_context = None
-        return True, f"Double-clicked '{text}' on screen."
+        return True, f"Double-clicked '{text}' on screen at ({vx}, {vy})."
 
     def type_into_field(self, target: Dict[str, Any], text: str) -> Tuple[bool, str]:
-        """Focuses field by clicking and types text."""
+        """Focuses field with verified cursor click and types text."""
         if not target:
             return False, "Target field not found."
 
         cx, cy = target["center"]
         if self.test_mode:
-            pyautogui.moveTo(cx, cy, duration=0.25)
-            return True, f"[Test Mode] Positioned cursor at input field ({cx}, {cy}) to type '{text}'."
+            vx, vy = self._move_and_verify_cursor(cx, cy, label="Input Field")
+            return True, f"[Test Mode] Positioned and verified cursor at input field ({vx}, {vy}) to type '{text}'."
 
-        pyautogui.moveTo(cx, cy, duration=0.2)
+        vx, vy = self._move_and_verify_cursor(cx, cy, label="Input Field")
+        time.sleep(0.08)
         pyautogui.click()
         time.sleep(0.15)
         # Insertion via Windows clipboard for accuracy
@@ -1379,7 +1485,8 @@ class ScreenVision:
             pyautogui.hotkey('ctrl', 'v')
         except Exception:
             pyautogui.write(text, interval=0.02)
-        return True, f"Typed text into field at ({cx}, {cy})."
+        return True, f"Typed text into field at ({vx}, {vy})."
+
 
     def scroll(self, direction: str = "down", amount: int = 350) -> Tuple[bool, str]:
         """Scrolls the current window up or down."""

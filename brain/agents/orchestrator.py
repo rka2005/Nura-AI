@@ -279,6 +279,98 @@ class AgentOrchestrator:
         """Convenience method to test a specific single file."""
         return self.test_project(target_file=file_path, terminal_allowed=terminal_allowed)
 
+    def resolve_project_workspace(
+        self,
+        target_name: Optional[str] = None,
+        from_screen: bool = False,
+    ) -> Tuple[str, str, Optional[str]]:
+        """
+        Resolves a named project (<project_name>) or currently opened project on screen
+        into (workspace_path, human_readable_description, optional_active_file).
+        """
+        detected_file = None
+        clean_name = (target_name or "").strip().strip("'\"")
+        generic_names = {"", "current_project", "screen_project", "current", "this", "opened_project"}
+
+        if clean_name and clean_name.lower() not in generic_names:
+            resolved = self.project_agent.resolve_workspace_target(clean_name)
+            return resolved, f"project '{os.path.basename(resolved)}'", None
+
+        if from_screen or not clean_name or clean_name.lower() in generic_names:
+            try:
+                screen_info = self.screen_agent.desktop_ctrl.detect_target_from_screen()
+                sc_proj = screen_info.get("project_name")
+                detected_file = screen_info.get("file_name")
+                if sc_proj:
+                    resolved = self.project_agent.resolve_workspace_target(sc_proj)
+                    if os.path.basename(resolved).lower() == sc_proj.lower():
+                        return resolved, f"opened project '{os.path.basename(resolved)}'", detected_file
+            except Exception:
+                pass
+
+        return self.workspace, f"project '{os.path.basename(self.workspace)}'", detected_file
+
+    def suggest_project_test_commands(
+        self,
+        workspace: Optional[str] = None,
+        target_name: Optional[str] = None,
+        from_screen: bool = False,
+    ) -> Dict[str, Any]:
+        """Generates recommended terminal commands to test a named or currently opened project."""
+        if workspace and os.path.isdir(workspace):
+            target_ws = workspace
+            target_desc = f"project '{os.path.basename(workspace)}'"
+        else:
+            target_ws, target_desc, _ = self.resolve_project_workspace(target_name=target_name, from_screen=from_screen)
+
+        self.assign_agents_for_intent("AGENT_PROJECT_TEST_COMMANDS", query=f"terminal commands to test {target_desc}")
+        task = self.task_manager.create_task(
+            task_type="suggest_test_commands",
+            description=f"Generate terminal test commands for {target_desc}",
+            assigned_agents=["ProjectAgent"],
+            required_permission=PermissionLevel.OBSERVE,
+            metadata={"workspace": target_ws, "target_name": target_name or target_desc},
+        )
+        try:
+            res = self.project_agent.run_safe(task)
+            self.last_test_result = res
+            return res
+        finally:
+            self.release_agents(grace_period=3.5)
+
+    def find_project_bugs(
+        self,
+        workspace: Optional[str] = None,
+        target_name: Optional[str] = None,
+        target_file: Optional[str] = None,
+        from_screen: bool = False,
+    ) -> Dict[str, Any]:
+        """Finds bugs in a named or currently opened project using static + Ollama gemma3:4b inspection."""
+        if workspace and os.path.isdir(workspace):
+            target_ws = workspace
+            target_desc = f"project '{os.path.basename(workspace)}'"
+        else:
+            target_ws, target_desc, detected_file = self.resolve_project_workspace(
+                target_name=target_name, from_screen=from_screen
+            )
+            if not target_file and target_name == "current_file" and detected_file:
+                target_file = detected_file
+
+        self.assign_agents_for_intent("AGENT_PROJECT_FIND_BUGS", query=f"find bugs in {target_desc}")
+        task = self.task_manager.create_task(
+            task_type="find_bugs",
+            description=f"Find bugs in {target_desc}",
+            assigned_agents=["ProjectAgent"],
+            required_permission=PermissionLevel.OBSERVE,
+            metadata={"workspace": target_ws, "target_file": target_file, "target_name": target_name or target_desc},
+        )
+        try:
+            res = self.project_agent.run_safe(task)
+            self.last_test_result = res
+            return res
+        finally:
+            self.release_agents(grace_period=3.5)
+
     # -------------------------------------------------------------
     # 2. Background Task Monitoring Workflow
     # -------------------------------------------------------------
@@ -476,12 +568,23 @@ class AgentOrchestrator:
                         data["status"] = "READY"
                         data["active_task"] = ""
 
-                temp_bridge = f"{self.status_bridge_file}.tmp"
+                temp_bridge = f"{self.status_bridge_file}.{os.getpid()}.{threading.get_ident()}.tmp"
                 with open(temp_bridge, "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=2, ensure_ascii=False)
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(temp_bridge, self.status_bridge_file)
+                for attempt in range(4):
+                    try:
+                        os.replace(temp_bridge, self.status_bridge_file)
+                        break
+                    except (PermissionError, OSError):
+                        if attempt < 3:
+                            time.sleep(0.03)
+                        elif os.path.exists(temp_bridge):
+                            try:
+                                os.remove(temp_bridge)
+                            except Exception:
+                                pass
             except Exception:
                 pass
 
@@ -648,8 +751,19 @@ class AgentOrchestrator:
             # Reset custom assignments
             self._custom_assigned_tasks.clear()
 
+            # 1a. Project Bug Finding & Test Command Advice
+            if intent in ["AGENT_PROJECT_FIND_BUGS", "IntentType.AGENT_PROJECT_FIND_BUGS"]:
+                self.project_agent.status = AgentStatus.BUSY
+                self._custom_assigned_tasks["project_tester"] = "Scanning project for bugs via AST + Ollama gemma3:4b"
+                self._custom_assigned_tasks["ProjectAgent"] = "Scanning project for bugs via AST + Ollama gemma3:4b"
+
+            elif intent in ["AGENT_PROJECT_TEST_COMMANDS", "IntentType.AGENT_PROJECT_TEST_COMMANDS"]:
+                self.project_agent.status = AgentStatus.BUSY
+                self._custom_assigned_tasks["project_tester"] = "Generating terminal test commands via Ollama gemma3:4b"
+                self._custom_assigned_tasks["ProjectAgent"] = "Generating terminal test commands via Ollama gemma3:4b"
+
             # 1. Project Testing & Inspection
-            if intent in ["AGENT_PROJECT_TEST", "IntentType.AGENT_PROJECT_TEST"] or any(k in q for k in ["test", "testing", "run test"]):
+            elif intent in ["AGENT_PROJECT_TEST", "IntentType.AGENT_PROJECT_TEST"] or any(k in q for k in ["test", "testing", "run test"]):
                 self.project_agent.status = AgentStatus.BUSY
                 self._custom_assigned_tasks["project_tester"] = "Executing project test suite & AST syntax validation"
                 self._custom_assigned_tasks["ProjectAgent"] = "Executing project test suite & AST syntax validation"

@@ -94,12 +94,12 @@ class ScreenAgent(BaseAgent):
                 return {"success": False, "error": "No target specified for screen interaction."}
             
             self.emit_progress(task.task_id, 50.0, f"Locating target '{target}' on screen...")
-            found, el_type, (cx, cy) = self.screen_vision.find_target(target)
-            if found:
-                import pyautogui
-                pyautogui.click(cx, cy)
-                msg = f"Successfully interacted with '{target}' ({el_type}) at coordinates ({cx}, {cy})."
-                return {"success": True, "message": msg, "target": target, "coords": (cx, cy)}
+            target_elem = self.screen_vision.find_target(target)
+            if target_elem:
+                success, msg = self.screen_vision.click_target(target_elem)
+                cx, cy = target_elem["center"]
+                el_type = target_elem.get("type", "element")
+                return {"success": success, "message": msg, "target": target, "coords": (cx, cy)}
             else:
                 msg = f"Could not find target '{target}' on the visible screen."
                 return {"success": False, "message": msg, "target": target}

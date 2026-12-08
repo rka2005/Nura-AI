@@ -115,13 +115,13 @@ class ProviderRouter:
         candidates = self.discovery.get_available_models(modality=task_modality)
 
         if privacy_mode == "offline_only":
-            candidates = [c for c in candidates if c.provider == "local"]
+            candidates = [c for c in candidates if c.provider in ("ollama", "local")]
 
         # Filter out providers currently OPEN in circuit breaker
         healthy_candidates = [c for c in candidates if self.is_provider_available(c.provider)]
         if not healthy_candidates:
             # If all external circuits are OPEN, fall back to local engine
-            local_models = [c for c in candidates if c.provider == "local"]
+            local_models = [c for c in candidates if c.provider in ("ollama", "local")]
             return local_models[0] if local_models else None
 
         # User preference match
@@ -129,6 +129,14 @@ class ProviderRouter:
             for c in healthy_candidates:
                 if user_preference.lower() in c.model_id.lower() or user_preference.lower() in c.provider.lower():
                     return c
+
+        # Prefer local Ollama (gemma3:4b) when available for conversational & code tasks
+        import os
+        primary_pref = os.getenv("NEURA_PRIMARY_LLM", "ollama").strip().lower()
+        if primary_pref == "ollama":
+            ollama_models = [c for c in healthy_candidates if c.provider == "ollama"]
+            if ollama_models:
+                return ollama_models[0]
 
         # If speed is preferred (e.g. conversational small talk)
         if prefer_speed:

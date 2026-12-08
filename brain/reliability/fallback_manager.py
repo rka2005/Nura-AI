@@ -48,7 +48,7 @@ class FallbackManager:
 
     def get_fallback_provider(self, primary: str, available_providers: Optional[List[str]] = None) -> str:
         """Selects the first alternative healthy provider in sequence."""
-        candidates = available_providers or ["gemini", "groq", "local"]
+        candidates = available_providers or ["ollama", "gemini", "groq", "local"]
         for c in candidates:
             if c.lower() != primary.lower() and self.router.is_provider_available(c):
                 return c

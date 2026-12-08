@@ -364,13 +364,53 @@ class DesktopController:
     # High-Level Screen Vision Actions
     # ==========================================
 
+    def ensure_youtube_open(self) -> bool:
+        """
+        Brings YouTube to the foreground if already open in a browser,
+        or launches https://www.youtube.com in the default browser and waits for load.
+        """
+        title = self.get_active_window_title().lower()
+        if "youtube" in title:
+            return True
+        if self.focus_window_by_keyword("YouTube"):
+            time.sleep(0.5)
+            return True
+        for kw in ["Brave", "Chrome", "Edge", "Firefox", "Opera"]:
+            if self.focus_window_by_keyword(kw):
+                time.sleep(0.3)
+                title = self.get_active_window_title().lower()
+                if "youtube" in title:
+                    return True
+        # Open in default browser
+        import webbrowser
+        print("[DesktopController] Opening https://www.youtube.com in browser...")
+        webbrowser.open("https://www.youtube.com")
+        time.sleep(2.5)
+        return True
+
+    def ensure_browser_open(self, url: Optional[str] = None) -> bool:
+        """Brings the active browser to foreground or opens URL."""
+        title = self.get_active_window_title().lower()
+        if any(k in title for k in ["google", "youtube", "brave", "chrome", "edge", "firefox"]):
+            return True
+        for kw in ["Brave", "Chrome", "Edge", "Firefox", "Google", "YouTube"]:
+            if self.focus_window_by_keyword(kw):
+                time.sleep(0.35)
+                return True
+        if url:
+            import webbrowser
+            webbrowser.open(url)
+            time.sleep(2.0)
+            return True
+        return False
+
     def _ensure_foreground_window_for_target(self, description: str):
         """Ensures the appropriate application window is in the foreground for screen actions."""
         d = description.lower()
-        if any(k in d for k in ["google", "search", "result", "video", "youtube", "song", "browser", "link", "website", "tab", "bar", "box", "description"]):
+        if any(k in d for k in ["google", "search", "result", "video", "youtube", "song", "browser", "link", "website", "tab", "bar", "box", "description", "mix"]):
             title = self.get_active_window_title().lower()
             if not any(k in title for k in ["google", "youtube", "brave", "chrome", "edge", "firefox", "search"]):
-                for kw in ["Google", "YouTube", "Brave", "Chrome", "Edge", "Firefox", "Search"]:
+                for kw in ["YouTube", "Google", "Brave", "Chrome", "Edge", "Firefox", "Search"]:
                     if self.focus_window_by_keyword(kw):
                         time.sleep(0.35)
                         break
@@ -407,15 +447,17 @@ class DesktopController:
         """
         # 1. Bring browser window to foreground
         self._ensure_foreground_window_for_target("browser link")
+        active_title = self.get_active_window_title().lower()
+        is_youtube = "youtube" in active_title
 
         # 2. Formulate search target
         if isinstance(description_or_index, int):
-            target_desc = f"{description_or_index} link"
+            target_desc = f"{description_or_index} video" if is_youtube else f"{description_or_index} link"
             idx = description_or_index
         else:
-            target_desc = str(description_or_index).strip()
+            raw_str = str(description_or_index).strip()
             # Extract ordinal if present
-            ord_match = re.search(r"\b(\d+|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th)\b", target_desc.lower())
+            ord_match = re.search(r"\b(\d+|first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th)\b", raw_str.lower())
             idx = 1
             if ord_match:
                 tok = ord_match.group(1).lower()
@@ -426,6 +468,11 @@ class DesktopController:
                     idx = int(tok)
                 idx = idx or 1
 
+            if is_youtube and not any(w in raw_str.lower() for w in ["video", "song", "mix"]):
+                target_desc = f"{idx} video"
+            else:
+                target_desc = raw_str
+
         # 3. Dynamic Screen Vision detection
         try:
             target = self.screen_vision.find_target(target_desc)
@@ -433,7 +480,8 @@ class DesktopController:
                 success, msg = self.screen_vision.click_target(target)
                 if success:
                     link_txt = target.get("text", "")[:50]
-                    return True, f"Clicked link '{link_txt}' on your browser, Sir."
+                    kind = "video" if is_youtube else "link"
+                    return True, f"Clicked {kind} '{link_txt}' on your screen, Sir."
         except Exception as e:
             print(f"[DesktopController] click_link dynamic target note: {e}")
 
@@ -443,6 +491,7 @@ class DesktopController:
             return True, fallback_res
         except Exception as e:
             return False, f"Could not click link on browser: {e}"
+
 
     def screen_type(self, description: str, text: str) -> Tuple[bool, str]:
         """

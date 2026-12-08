@@ -367,6 +367,28 @@ class ContextMemoryAgent(BaseAgent):
             what_need_to_learn["query_topic"] = "background_status"
             what_need_to_learn["takeaway"] = "User inquired about background activity and processes."
 
+        # 9a. Project Bug Finding & Error Discovery
+        elif any(p in cmd_lower for p in ["find bug", "find bugs", "check bug", "check bugs", "detect bug", "bugs in", "issues in"]) and any(
+            p in cmd_lower for p in ["project", "file", "code", "app", "workspace", "screen", "current", "opened"]
+        ):
+            memory_type = "fixed" if execution_success is True else "temporary"
+            context_type = "code"
+            task_slug = "project_bug_finding"
+            target_name = "bug_hunter_subsystem"
+            what_need_to_learn["command_intent"] = task_slug
+            what_need_to_learn["takeaway"] = f"Bug analysis requested: {cmd_raw}"
+
+        # 9b. Project Terminal Test Command Generation
+        elif any(p in cmd_lower for p in ["terminal command", "terminal commands", "test command", "test commands", "commands to test"]) and any(
+            p in cmd_lower for p in ["project", "file", "code", "app", "workspace", "screen", "current", "opened"]
+        ):
+            memory_type = "fixed" if execution_success is True else "temporary"
+            context_type = "code"
+            task_slug = "project_test_command_generation"
+            target_name = "test_command_advisor"
+            what_need_to_learn["command_intent"] = task_slug
+            what_need_to_learn["takeaway"] = f"Terminal test commands requested: {cmd_raw}"
+
         # 9. Project & Code File Testing
         elif "test" in cmd_lower and any(
             p in cmd_lower for p in ["project", "file", "code", "app", "script", "suite", "workspace", "screen", "current"]
@@ -734,6 +756,24 @@ class ContextMemoryAgent(BaseAgent):
                     context_obj["details"].update(extra_details)
                 if exec_success is True:
                     context_obj["memory_type"] = "fixed"
+
+                # Enrich ambiguous conversational context asynchronously via local Ollama if available
+                if (
+                    context_obj.get("task") == "conversational_dialogue"
+                    and exec_success is None
+                    and not os.environ.get("NEURA_DISABLE_BG_OLLAMA")
+                ):
+                    try:
+                        from brain.ollama_client import get_ollama_client
+                        ollama = get_ollama_client()
+                        if ollama.is_available():
+                            ai_ctx = ollama.understand_user_context(user_query=cmd_text)
+                            if ai_ctx and isinstance(ai_ctx, dict):
+                                context_obj["details"]["ollama_context"] = ai_ctx
+                                if ai_ctx.get("context_summary"):
+                                    context_obj["details"]["takeaway"] = ai_ctx["context_summary"]
+                    except Exception:
+                        pass
 
                 # Update active context snapshot
                 self.update_active_context(context_obj)

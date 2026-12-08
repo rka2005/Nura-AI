@@ -11,6 +11,8 @@ status_bridge.json
 
 Rohit Kumar Adak.jpg
 Sneha Kuila.jpg
+*.jpg
+*.png
 owner_profile.json
 known_faces.json
 images/
@@ -28,3 +30,4 @@ sent_emails/
 *.json
 audio/
 video/
+stock_reports/

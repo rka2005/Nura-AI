@@ -11,6 +11,7 @@ import sys
 import glob
 import json
 import time
+import threading
 import datetime
 import subprocess
 from typing import Dict, Any, List, Optional, Tuple
@@ -107,7 +108,14 @@ class ProjectAgent(BaseAgent):
         if task_type in ["project_test", "test_project", "full_test"]:
             return self.test_project_with_permission(workspace, terminal_allowed=terminal_allowed, task=task, prefer_dedicated_gpu=prefer_dedicated_gpu)
 
+        elif task_type in ["suggest_test_commands", "test_commands"]:
+            return self.generate_test_commands(workspace, task=task)
+
+        elif task_type in ["find_bugs", "bug_scan", "find_project_bugs"]:
+            return self.find_project_bugs(workspace, target_file=target_file, task=task)
+
         elif task_type in ["inspect_project", "project_inspect"]:
+            project_info = self.inspect_project_structure(workspace)
             dep_findings = self.check_dependencies(workspace)
             for f in dep_findings:
                 self.emit_finding(task.task_id, f)
@@ -414,12 +422,24 @@ class ProjectAgent(BaseAgent):
             if active:
                 data["show_live_terminal"] = True
 
-            temp_f = f"{bridge_file}.tmp"
+            temp_f = f"{bridge_file}.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(temp_f, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(temp_f, bridge_file)
+            for attempt in range(4):
+                try:
+                    os.replace(temp_f, bridge_file)
+                    break
+                except (PermissionError, OSError):
+                    if attempt < 3:
+                        time.sleep(0.03)
+                    else:
+                        try:
+                            if os.path.exists(temp_f):
+                                os.remove(temp_f)
+                        except Exception:
+                            pass
         except Exception:
             pass
 
@@ -430,7 +450,8 @@ class ProjectAgent(BaseAgent):
         title: str,
         task_id: str,
         gpu_device: Dict[str, Any],
-        timeout: int = 25
+        timeout: int = 25,
+        extra_env: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, str]:
         """
         Executes a test command with real-time live terminal streaming:
@@ -443,6 +464,8 @@ class ProjectAgent(BaseAgent):
         """
         cmd_str = " ".join(f'"{c}"' if " " in c else c for c in cmd) if isinstance(cmd, list) else cmd
         env = get_gpu_environment(gpu_device)
+        if extra_env:
+            env.update(extra_env)
         gpu_summary = gpu_device.get("summary", "GPU Accelerated")
 
         # Visual banner in console
@@ -539,9 +562,20 @@ class ProjectAgent(BaseAgent):
 
                     if time.time() - start_t > timeout:
                         try:
-                            proc.kill()
+                            if sys.platform == "win32":
+                                subprocess.run(
+                                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                    timeout=5,
+                                )
+                            else:
+                                proc.kill()
                         except Exception:
-                            pass
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
                         lines_buffer.append(f">> [TIMEOUT] Execution exceeded {timeout}s limit.")
                         break
 
@@ -711,6 +745,11 @@ class ProjectAgent(BaseAgent):
                 cmd = [py_exec, "-m", "unittest", "-v", base_fname]
                 suite_title = f"Test Suite: {rel_name}"
 
+            isolated_test_env = {
+                "NEURA_TEST_MODE": "1",
+                "NEURA_HEADLESS": "1",
+                "NEURA_TEST_INPUT_BRIDGE": os.path.join(self.default_workspace, ".agents", "test_input_bridge.json"),
+            }
             try:
                 retcode, stdout = self._execute_with_live_terminal(
                     cmd=cmd,
@@ -718,7 +757,8 @@ class ProjectAgent(BaseAgent):
                     title=suite_title,
                     task_id=f"test_{rel_name}",
                     gpu_device=gpu_device,
-                    timeout=20
+                    timeout=60,
+                    extra_env=isolated_test_env,
                 )
                 is_success = (retcode == 0)
 
@@ -1000,13 +1040,21 @@ class ProjectAgent(BaseAgent):
                 cmd = None
 
             if cmd:
+                isolated_file_env = None
+                if file_name.startswith("test_") or "unittest" in file_stats["imports"]:
+                    isolated_file_env = {
+                        "NEURA_TEST_MODE": "1",
+                        "NEURA_HEADLESS": "1",
+                        "NEURA_TEST_INPUT_BRIDGE": os.path.join(self.default_workspace, ".agents", "test_input_bridge.json"),
+                    }
                 retcode, output = self._execute_with_live_terminal(
                     cmd=cmd,
                     cwd=cwd,
                     title=f"File Test: {file_name}",
                     task_id=task_id,
                     gpu_device=gpu_device,
-                    timeout=20
+                    timeout=45,
+                    extra_env=isolated_file_env,
                 )
                 exec_result["exit_code"] = retcode
                 exec_result["output"] = output
@@ -1333,3 +1381,350 @@ class ProjectAgent(BaseAgent):
 
         full_report = "\n".join(md)
         return summary, full_report
+
+    # -------------------------------------------------------------
+    # Ollama-Assisted Test Command Advisor & Bug Finder
+    # -------------------------------------------------------------
+
+    def collect_project_manifest(self, workspace: str) -> Dict[str, Any]:
+        """Collects test files, entrypoints, package scripts, and tooling metadata."""
+        ignore_dirs = {".git", ".agents", "venv", ".venv", "__pycache__", "node_modules", "build", "dist"}
+        test_files: List[str] = []
+        entrypoints: List[str] = []
+        has_python_files = False
+        package_scripts: Dict[str, Any] = {}
+
+        for dirpath, dirnames, filenames in os.walk(workspace):
+            dirnames[:] = [d for d in dirnames if d not in ignore_dirs]
+            for f in filenames:
+                rel = os.path.relpath(os.path.join(dirpath, f), workspace)
+                low = f.lower()
+                if low.endswith(".py"):
+                    has_python_files = True
+                    if low.startswith("test_") or low.endswith("_test.py"):
+                        test_files.append(rel)
+                    elif low in {"app.py", "main.py", "neura.py", "run.py", "server.py", "index.py", "manage.py"}:
+                        entrypoints.append(rel)
+
+        test_files.sort(key=lambda p: (p.count(os.sep), p))
+        entrypoints.sort(key=lambda p: (p.count(os.sep), p))
+
+        pkg_json_path = os.path.join(workspace, "package.json")
+        if os.path.isfile(pkg_json_path):
+            try:
+                with open(pkg_json_path, "r", encoding="utf-8", errors="ignore") as f:
+                    pkg_data = json.load(f)
+                if isinstance(pkg_data.get("scripts"), dict):
+                    package_scripts = pkg_data["scripts"]
+            except Exception:
+                pass
+
+        req_path = os.path.join(workspace, "requirements.txt")
+        has_pytest = os.path.isfile(os.path.join(workspace, "pytest.ini"))
+        if os.path.isfile(req_path):
+            try:
+                with open(req_path, "r", encoding="utf-8", errors="ignore") as f:
+                    if "pytest" in f.read().lower():
+                        has_pytest = True
+            except Exception:
+                pass
+
+        return {
+            "test_files": test_files[:15],
+            "entrypoints": entrypoints[:8],
+            "has_python_files": has_python_files,
+            "has_requirements": os.path.isfile(req_path),
+            "has_pyproject": os.path.isfile(os.path.join(workspace, "pyproject.toml")),
+            "has_pytest": has_pytest,
+            "has_venv": os.path.isdir(os.path.join(workspace, "venv")) or os.path.isdir(os.path.join(workspace, ".venv")),
+            "has_go_mod": os.path.isfile(os.path.join(workspace, "go.mod")),
+            "has_cargo": os.path.isfile(os.path.join(workspace, "Cargo.toml")),
+            "package_scripts": package_scripts,
+        }
+
+    def generate_test_commands(self, workspace: str, task: Optional[Task] = None) -> Dict[str, Any]:
+        """Generates tailored terminal commands to test the target project using Ollama (gemma3:4b) + manifest inspection."""
+        task_id = task.task_id if task else "test_commands"
+        if not workspace or not os.path.isdir(workspace):
+            err = f"Project workspace '{workspace}' was not found."
+            return {"success": False, "error": err, "summary": err, "commands": []}
+
+        self.emit_progress(task_id, 20.0, f"Inspecting '{os.path.basename(workspace)}' for test suites and scripts...")
+        project_info = self.inspect_project_structure(workspace)
+        manifest = self.collect_project_manifest(workspace)
+
+        self.emit_progress(task_id, 55.0, "Generating terminal test commands via Ollama (gemma3:4b)...")
+        from brain.ollama_client import get_ollama_client
+        ollama = get_ollama_client()
+        advice = ollama.suggest_test_commands(project_info, manifest)
+
+        pname = project_info.get("project_name", os.path.basename(workspace))
+        cmds = advice.get("commands", [])
+        provider = advice.get("provider", "deterministic_fallback")
+
+        cmd_lines = []
+        for idx, item in enumerate(cmds, 1):
+            cmd_lines.append(f"{idx}. `{item['command']}` — {item['purpose']}")
+
+        summary_parts = [
+            f"Terminal test commands for project '{pname}' (via {provider}):",
+            *cmd_lines,
+        ]
+        if advice.get("notes"):
+            summary_parts.append(f"Note: {advice['notes']}")
+        summary = "\n".join(summary_parts)
+
+        md = [
+            f"# Terminal Test Commands: {pname}",
+            f"**Workspace**: `{workspace}`  ",
+            f"**Provider**: `{provider}`  ",
+            f"**Generated**: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ",
+            "",
+            f"## Overview\n{advice.get('summary', '')}",
+            "",
+            "## Recommended Terminal Commands",
+        ]
+        for idx, item in enumerate(cmds, 1):
+            md.append(f"### {idx}. {item.get('category', 'command').replace('_', ' ').title()}")
+            md.append(f"```powershell\n{item['command']}\n```")
+            md.append(f"- **Purpose**: {item['purpose']}\n")
+
+        if advice.get("notes"):
+            md.append(f"## Notes\n{advice['notes']}\n")
+
+        full_report = "\n".join(md)
+        report_path = self._save_report_file(full_report, prefix=f"test_commands_{pname}")
+        self.emit_progress(task_id, 100.0, f"Generated {len(cmds)} terminal test commands for '{pname}'.")
+
+        return {
+            "success": True,
+            "project_info": project_info,
+            "manifest": manifest,
+            "provider": provider,
+            "commands": cmds,
+            "summary": summary,
+            "full_report": full_report,
+            "report_file": report_path,
+        }
+
+    def collect_bug_scan_snippets(
+        self,
+        workspace: str,
+        target_file: Optional[str] = None,
+        max_files: int = 5,
+    ) -> List[Dict[str, Any]]:
+        """Collects bounded, line-numbered source snippets for AI bug analysis."""
+        ignore_dirs = {".git", ".agents", "venv", ".venv", "__pycache__", "node_modules", "build", "dist"}
+        code_exts = {".py", ".js", ".jsx", ".ts", ".tsx"}
+        candidates: List[Tuple[int, str, str]] = []
+
+        if target_file:
+            abs_target = target_file if os.path.isabs(target_file) else os.path.join(workspace, target_file)
+            if os.path.isfile(abs_target):
+                candidates.append((0, abs_target, os.path.relpath(abs_target, workspace)))
+
+        if not candidates:
+            priority_names = {"app.py", "main.py", "neura.py", "server.py", "index.js", "app.jsx", "app.tsx"}
+            for dirpath, dirnames, filenames in os.walk(workspace):
+                dirnames[:] = [d for d in dirnames if d not in ignore_dirs]
+                for f in filenames:
+                    ext = os.path.splitext(f)[1].lower()
+                    if ext not in code_exts or f.startswith("test_"):
+                        continue
+                    fpath = os.path.join(dirpath, f)
+                    rel = os.path.relpath(fpath, workspace)
+                    prio = 1 if f.lower() in priority_names else (2 if os.sep in rel else 3)
+                    candidates.append((prio, fpath, rel))
+
+        candidates.sort(key=lambda x: (x[0], x[2]))
+        snippets: List[Dict[str, Any]] = []
+        for _, fpath, rel in candidates[:max_files]:
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as fp:
+                    lines = fp.readlines()[:120]
+                numbered = "".join(f"{i}: {line}" for i, line in enumerate(lines, 1))
+                snippets.append({
+                    "file": rel,
+                    "start_line": 1,
+                    "end_line": len(lines),
+                    "content": numbered,
+                })
+            except Exception:
+                continue
+        return snippets
+
+    def _scan_static_bug_patterns(self, workspace: str, target_file: Optional[str] = None) -> List[Finding]:
+        """Detects concrete Python AST & code-quality bug patterns (bare except, mutable defaults)."""
+        findings: List[Finding] = []
+        ignore_dirs = {".git", ".agents", "venv", ".venv", "__pycache__", "node_modules", "build", "dist"}
+
+        py_targets: List[Tuple[str, str]] = []
+        if target_file:
+            abs_t = target_file if os.path.isabs(target_file) else os.path.join(workspace, target_file)
+            if os.path.isfile(abs_t) and abs_t.endswith(".py"):
+                py_targets.append((abs_t, os.path.relpath(abs_t, workspace)))
+        else:
+            for dirpath, dirnames, filenames in os.walk(workspace):
+                dirnames[:] = [d for d in dirnames if d not in ignore_dirs]
+                for f in filenames:
+                    if f.endswith(".py"):
+                        fpath = os.path.join(dirpath, f)
+                        py_targets.append((fpath, os.path.relpath(fpath, workspace)))
+
+        for fpath, rel_path in py_targets[:80]:
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as fp:
+                    source = fp.read()
+                tree = ast.parse(source, filename=rel_path)
+            except SyntaxError:
+                continue
+            except Exception:
+                continue
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ExceptHandler) and node.type is None:
+                    findings.append(
+                        Finding(
+                            category=FindingCategory.BUG,
+                            severity=Severity.MEDIUM,
+                            title=f"Bare except clause in {os.path.basename(rel_path)}",
+                            description=f"Bare 'except:' at line {node.lineno} catches SystemExit/KeyboardInterrupt and hides bugs.",
+                            file_path=rel_path,
+                            line_number=node.lineno,
+                            suggestion="Catch specific exceptions (e.g., 'except Exception as exc:') and log the failure.",
+                        )
+                    )
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for default in node.args.defaults + [d for d in node.args.kw_defaults if d is not None]:
+                        if isinstance(default, (ast.List, ast.Dict, ast.Set)):
+                            findings.append(
+                                Finding(
+                                    category=FindingCategory.BUG,
+                                    severity=Severity.HIGH,
+                                    title=f"Mutable default argument in {node.name}()",
+                                    description=f"Function '{node.name}' in {rel_path}:{node.lineno} uses a mutable default argument, causing state leakage across calls.",
+                                    file_path=rel_path,
+                                    line_number=node.lineno,
+                                    suggestion="Use None as default and initialize inside the function body.",
+                                )
+                            )
+                            break
+
+        return findings[:25]
+
+    def find_project_bugs(
+        self,
+        workspace: str,
+        target_file: Optional[str] = None,
+        task: Optional[Task] = None,
+    ) -> Dict[str, Any]:
+        """
+        Finds bugs in a named or currently opened project by combining:
+        1. Dependency & syntax/AST defect detection
+        2. Static bug pattern scanning (mutable defaults, bare excepts)
+        3. Local Ollama (gemma3:4b) deep code review on project source files
+        """
+        task_id = task.task_id if task else "find_bugs"
+        if not workspace or not os.path.isdir(workspace):
+            err = f"Project workspace '{workspace}' was not found."
+            return {"success": False, "error": err, "summary": err, "findings": [], "bugs": []}
+
+        self.emit_progress(task_id, 15.0, f"Scanning '{os.path.basename(workspace)}' for dependencies and syntax defects...")
+        project_info = self.inspect_project_structure(workspace)
+        pname = project_info.get("project_name", os.path.basename(workspace))
+
+        findings: List[Finding] = []
+        findings.extend(self.check_dependencies(workspace))
+        findings.extend(self.analyze_code_and_architecture(workspace))
+        findings.extend(self._scan_static_bug_patterns(workspace, target_file=target_file))
+
+        self.emit_progress(task_id, 55.0, "Running Ollama (gemma3:4b) AI bug inspection across source files...")
+        snippets = self.collect_bug_scan_snippets(workspace, target_file=target_file)
+        from brain.ollama_client import get_ollama_client
+        ollama = get_ollama_client()
+        ai_res = ollama.find_bugs_with_ai(
+            project_info=project_info,
+            code_snippets=snippets,
+            static_findings=[f.to_dict() for f in findings],
+        )
+
+        sev_map = {
+            "CRITICAL": Severity.CRITICAL,
+            "HIGH": Severity.HIGH,
+            "MEDIUM": Severity.MEDIUM,
+            "LOW": Severity.LOW,
+        }
+        for b in ai_res.get("bugs", []):
+            f_obj = Finding(
+                category=FindingCategory.BUG,
+                severity=sev_map.get(b.get("severity", "MEDIUM"), Severity.MEDIUM),
+                title=b.get("title", "AI-Detected Bug"),
+                description=b.get("description", ""),
+                file_path=b.get("file"),
+                line_number=b.get("line"),
+                suggestion=b.get("fix"),
+            )
+            findings.append(f_obj)
+
+        sev_rank = {Severity.CRITICAL: 4, Severity.HIGH: 3, Severity.MEDIUM: 2, Severity.LOW: 1, Severity.INFO: 0}
+        findings.sort(key=lambda f: sev_rank.get(f.severity, 0), reverse=True)
+
+        for f in findings[:20]:
+            self.emit_finding(task_id, f)
+
+        crit_high = [f for f in findings if f.severity in (Severity.CRITICAL, Severity.HIGH)]
+        med_items = [f for f in findings if f.severity == Severity.MEDIUM]
+
+        provider = ai_res.get("provider", "static_only")
+        summary_lines = [
+            f"Bug analysis completed for '{pname}' (engine: {provider}).",
+            f"Total issues found: {len(findings)} ({len(crit_high)} critical/high, {len(med_items)} medium).",
+        ]
+        if findings:
+            for item in findings[:4]:
+                loc = f"{item.file_path}:{item.line_number}" if item.line_number else (item.file_path or "general")
+                summary_lines.append(f"• [{item.severity.value}] {item.title} ({loc}) — {item.description[:140]}")
+        else:
+            summary_lines.append("No critical or syntax bugs were detected.")
+
+        summary = "\n".join(summary_lines)
+
+        md = [
+            f"# Bug Discovery Report: {pname}",
+            f"**Workspace**: `{workspace}`  ",
+            f"**Analysis Engine**: `{provider}`  ",
+            f"**Generated**: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ",
+            "",
+            f"## Summary\n{ai_res.get('summary', '')}\n",
+            f"- **Total Issues**: {len(findings)}",
+            f"- **Critical/High**: {len(crit_high)}",
+            f"- **Medium**: {len(med_items)}",
+            "",
+            "## Detected Bugs & Recommended Fixes",
+        ]
+        if findings:
+            for item in findings:
+                loc = f"{item.file_path}:{item.line_number}" if item.line_number else (item.file_path or "General")
+                md.append(f"### [{item.severity.value}] {item.title}")
+                md.append(f"- **Location**: `{loc}`")
+                md.append(f"- **Description**: {item.description}")
+                if item.suggestion:
+                    md.append(f"- **Recommended Fix**: {item.suggestion}")
+                md.append("")
+        else:
+            md.append("No bugs detected across scanned files.")
+
+        full_report = "\n".join(md)
+        report_path = self._save_report_file(full_report, prefix=f"bug_report_{pname}")
+        self.emit_progress(task_id, 100.0, f"Bug scan completed for '{pname}'.")
+
+        return {
+            "success": True,
+            "project_info": project_info,
+            "provider": provider,
+            "bugs": ai_res.get("bugs", []),
+            "findings": [f.to_dict() for f in findings],
+            "summary": summary,
+            "full_report": full_report,
+            "report_file": report_path,
+        }

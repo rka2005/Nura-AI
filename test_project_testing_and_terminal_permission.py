@@ -39,6 +39,8 @@ class TestProjectTestingAndTerminalPermission(unittest.TestCase):
             ("test this file", "file", "current_file", True, None),
             ("test this project with terminal access", "project", "current_project", False, True),
             ("test this project without terminal", "project", "current_project", False, False),
+            ("test current project on the screen terminal access is granted", "screen", "screen_project", True, True),
+            ("test the current project on the screen with terminal access is granted", "screen", "screen_project", True, True),
         ]
 
         for query, expected_type, expected_name, expected_screen, expected_perm in test_cases:
@@ -140,6 +142,11 @@ ModuleNotFoundError: No module named 'non_existent_super_library'
             "access the terminal",
             "allow",
             "grant",
+            "granted",
+            "terminal access is granted",
+            "terminal access granted",
+            "access is granted",
+            "permission is granted",
             "proceed with terminal"
         ]
         for y in yes_cases:
@@ -154,7 +161,9 @@ ModuleNotFoundError: No module named 'non_existent_super_library'
             "deny",
             "without terminal",
             "no terminal",
-            "cancel"
+            "cancel",
+            "terminal access is denied",
+            "terminal access denied"
         ]
         for n in no_cases:
             self.assertFalse(classify_terminal_permission_reply(n), f"Expected False for '{n}'")
@@ -173,6 +182,12 @@ ModuleNotFoundError: No module named 'non_existent_super_library'
         # 4. Test permission granted via input bridge with compound phrase
         with open(INPUT_BRIDGE_FILE, "w", encoding="utf-8") as f:
             json.dump(["ok, access the terminal"], f)
+        perm = prompt_user_for_terminal_permission("test target project", timeout=0.5)
+        self.assertTrue(perm)
+
+        # 4b. Test permission granted via input bridge with user phrase "terminal access is granted"
+        with open(INPUT_BRIDGE_FILE, "w", encoding="utf-8") as f:
+            json.dump(["terminal access is granted"], f)
         perm = prompt_user_for_terminal_permission("test target project", timeout=0.5)
         self.assertTrue(perm)
 

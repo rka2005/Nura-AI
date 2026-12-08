@@ -89,21 +89,41 @@ class MemoryManager:
         except Exception as e:
             print(f"[MemoryManager] Legacy migration note: {e}")
 
+    def _atomic_save_file(self, path: str, data: Any):
+        import time
+        import threading
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        temp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(temp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(4):
+            try:
+                os.replace(temp_path, path)
+                return
+            except (PermissionError, OSError):
+                if attempt < 3:
+                    time.sleep(0.03)
+                else:
+                    if os.path.exists(temp_path):
+                        try:
+                            os.remove(temp_path)
+                        except Exception:
+                            pass
+                    raise
+
     def save_user_memory(self):
         """Persist user memory to user_memory.json."""
         try:
-            os.makedirs(os.path.dirname(self.user_memory_path), exist_ok=True)
-            with open(self.user_memory_path, "w", encoding="utf-8") as f:
-                json.dump(self.user_memory, f, indent=4, ensure_ascii=False)
+            self._atomic_save_file(self.user_memory_path, self.user_memory)
         except Exception as e:
             print(f"[MemoryManager] Error saving user memory: {e}")
 
     def save_conv_memory(self):
         """Persist conversation memory to conversation_memory.json."""
         try:
-            os.makedirs(os.path.dirname(self.conv_memory_path), exist_ok=True)
-            with open(self.conv_memory_path, "w", encoding="utf-8") as f:
-                json.dump(self.conv_memory, f, indent=4, ensure_ascii=False)
+            self._atomic_save_file(self.conv_memory_path, self.conv_memory)
         except Exception as e:
             print(f"[MemoryManager] Error saving conversation memory: {e}")
 

@@ -76,6 +76,8 @@ class IntentType:
 
     # Multi-Agent Orchestration
     AGENT_PROJECT_TEST = "AGENT_PROJECT_TEST"
+    AGENT_PROJECT_TEST_COMMANDS = "AGENT_PROJECT_TEST_COMMANDS"
+    AGENT_PROJECT_FIND_BUGS = "AGENT_PROJECT_FIND_BUGS"
     AGENT_PROJECT_DIAGNOSTIC = "AGENT_PROJECT_DIAGNOSTIC"
     AGENT_MONITOR_START = "AGENT_MONITOR_START"
     AGENT_MONITOR_STOP = "AGENT_MONITOR_STOP"
@@ -467,6 +469,87 @@ def route_intent(query: str) -> Tuple[str, Dict[str, Any]]:
     ]) or re.search(r"\b(?:check|scan|audit|find|tell|show|report)\s+(?:only\s+)?(?:the\s+)?(?:major\s+)?vulnerabilit\w*\b", q):
         return IntentType.AGENT_VULNERABILITY_SCAN, {}
 
+    # Multi-Agent Subsystem: Project Terminal Test Commands Advisor (Ollama gemma3:4b)
+    wants_test_commands = (
+        re.search(
+            r"\b(?:terminal|cli|shell|powershell|cmd|run|testing)\s+commands?\b.*\b(?:test|testing|verify|check|project|code|app)\b"
+            r"|\bcommands?\s+(?:to\s+)?(?:test|verify|run\s+tests\s+on)\b",
+            q,
+        )
+        or any(p in q for p in [
+            "terminal commands to test", "terminal command to test", "commands to test",
+            "command to test", "how to test this project in terminal", "test commands for"
+        ])
+    )
+    if wants_test_commands:
+        cmd_meta: Dict[str, Any] = {"from_screen": False, "target_type": "project", "target_name": "current_project"}
+        is_screen_open = any(p in q for p in [
+            "on screen", "on the screen", "on my screen", "opened", "open project",
+            "current project", "this project", "you can see"
+        ])
+        if is_screen_open:
+            cmd_meta["from_screen"] = True
+            if "screen" in q or "opened" in q or "open project" in q:
+                cmd_meta["target_type"] = "screen"
+                cmd_meta["target_name"] = "screen_project"
+
+        named_cmd_proj = (
+            re.search(r"\b(?:project|repo|app)\s+['\"]?([a-zA-Z0-9_\-]+)['\"]?", query, flags=re.IGNORECASE)
+            or re.search(r"\btest\s+([a-zA-Z0-9_\-]+)\s+project\b", query, flags=re.IGNORECASE)
+            or re.search(r"\bfor\s+([a-zA-Z0-9_\-]+)\s+project\b", query, flags=re.IGNORECASE)
+        )
+        if named_cmd_proj:
+            cand = named_cmd_proj.group(1).strip()
+            if cand.lower() not in {"this", "the", "my", "a", "current", "opened", "open", "screen", "in", "on", "to"}:
+                cmd_meta["target_type"] = "named_project"
+                cmd_meta["target_name"] = cand
+                cmd_meta["from_screen"] = False
+        return IntentType.AGENT_PROJECT_TEST_COMMANDS, cmd_meta
+
+    # Multi-Agent Subsystem: Project Bug Discovery & Code Audit (Static + Ollama gemma3:4b)
+    wants_find_bugs = (
+        re.search(
+            r"\b(?:find|detect|check|scan|locate|identify|list|show|analyze|analyse)\s+(?:all\s+|the\s+|any\s+)?(?:bugs?|defects?|errors?|issues?)\b"
+            r"(?:\s+(?:in|on|of|for)\s+(?:(?:the|this|my|current|opened|open|active)\s+)?(?:[\w\-]+\s+)?(?:project|codebase|code|app|repo|repository|file))?",
+            q,
+        )
+        and any(ctx_w in q for ctx_w in [
+            "bug", "bugs", "defect", "defects", "project", "codebase", "code", "opened", "current", "repo", "file"
+        ])
+        and not any(w in q for w in ["website", "url", "http", "browser", "error log", "error logs"])
+    )
+    if wants_find_bugs:
+        bug_meta: Dict[str, Any] = {"from_screen": False, "target_type": "project", "target_name": "current_project"}
+        is_screen_open = any(p in q for p in [
+            "on screen", "on the screen", "on my screen", "opened", "open project",
+            "current project", "this project", "you can see"
+        ])
+        if is_screen_open:
+            bug_meta["from_screen"] = True
+            if "screen" in q or "opened" in q or "open project" in q:
+                bug_meta["target_type"] = "screen"
+                bug_meta["target_name"] = "screen_project"
+
+        file_match = re.search(r"\b([a-zA-Z0-9_\-]+\.(?:py|js|ts|jsx|tsx|html|css|json))\b", query, flags=re.IGNORECASE)
+        if file_match:
+            bug_meta["target_type"] = "file"
+            bug_meta["target_name"] = file_match.group(1).strip()
+        else:
+            named_bug_proj = (
+                re.search(r"\b(?:in|of|for)\s+(?:project\s+)?['\"]?([a-zA-Z0-9_\-]+)['\"]?(?:\s+project)?\s*$", query, flags=re.IGNORECASE)
+                or re.search(r"\bproject\s+['\"]?([a-zA-Z0-9_\-]+)['\"]?", query, flags=re.IGNORECASE)
+            )
+            if named_bug_proj:
+                cand = named_bug_proj.group(1).strip()
+                if cand.lower() not in {
+                    "project", "current", "this", "my", "the", "a", "opened", "open",
+                    "screen", "code", "codebase", "app", "file", "bugs", "bug"
+                }:
+                    bug_meta["target_type"] = "named_project"
+                    bug_meta["target_name"] = cand
+                    bug_meta["from_screen"] = False
+        return IntentType.AGENT_PROJECT_FIND_BUGS, bug_meta
+
     # Multi-Agent Subsystem: Comprehensive Project & File Testing Workflow
     # "Neura, test my project", "test this project", "can you please test this current project",
     # "test current project on the screen", "test current project that you can see",
@@ -502,10 +585,26 @@ def route_intent(query: str) -> Tuple[str, Dict[str, Any]]:
         proj_meta = {}
 
         # 1. Terminal Permission Cues
-        if any(p in q for p in ['with terminal permission', 'with terminal access', 'allow terminal', 'grant terminal', 'give terminal access', 'terminal permission granted', 'use terminal', 'access terminal', 'in terminal']):
-            proj_meta["terminal_permission_granted"] = True
-        elif any(p in q for p in ['without terminal', 'no terminal', 'dont access terminal', "don't access terminal", 'deny terminal', 'no terminal access', 'without terminal access']):
+        terminal_affirmative = [
+            'with terminal permission', 'with terminal access', 'allow terminal',
+            'grant terminal', 'give terminal access', 'terminal permission granted',
+            'terminal permission is granted', 'terminal access is granted',
+            'terminal access granted', 'terminal access allowed', 'terminal access is allowed',
+            'grant terminal access', 'give terminal permission', 'access is granted',
+            'permission is granted', 'access granted', 'permission granted',
+            'terminal granted', 'use terminal', 'access terminal', 'in terminal',
+            'with terminal', 'terminal allowed'
+        ]
+        terminal_negative = [
+            'without terminal', 'no terminal', 'dont access terminal', "don't access terminal",
+            'deny terminal', 'no terminal access', 'without terminal access', 'deny terminal access',
+            'terminal access denied', 'terminal denied', 'terminal not granted', 'terminal is not granted',
+            'terminal permission denied', 'access denied', 'permission denied'
+        ]
+        if any(p in q for p in terminal_negative):
             proj_meta["terminal_permission_granted"] = False
+        elif any(p in q for p in terminal_affirmative):
+            proj_meta["terminal_permission_granted"] = True
         else:
             proj_meta["terminal_permission_granted"] = None
 
@@ -644,6 +743,17 @@ def route_intent(query: str) -> Tuple[str, Dict[str, Any]]:
         'what is on the background', "what's on the background"
     ]) or (has_bg_kw and any(w in q for w in ['running', 'happening', 'happens', 'tasks', 'activity', 'status', 'apps', 'processes', 'going on', 'what'])):
         return IntentType.SYSTEM_BACKGROUND_STATUS, {}
+
+    # Terminal Permissions (standalone grant/revoke)
+    has_terminal_perm_phrase = any(p in q for p in [
+        'terminal permission', 'terminal access', 'take terminal permission', 'take terminal access',
+        'allow terminal access', 'grant terminal access', 'allow terminal permission', 'grant terminal permission',
+        'give terminal access', 'give terminal permission'
+    ])
+    if has_terminal_perm_phrase:
+        is_revoke = any(w in q for w in ['stop', 'disable', 'revoke', 'deny', 'no', 'without'])
+        action = "revoke" if is_revoke else "grant"
+        return IntentType.SYSTEM_PERMISSION, {"action": action, "permission_type": "terminal"}
 
     # Screen and Background Work Permissions (standalone grant/revoke or compound screen inspection)
     has_perm_phrase = any(p in q for p in [
@@ -804,14 +914,14 @@ def route_intent(query: str) -> Tuple[str, Dict[str, Any]]:
             "target": screen_type_match.group(2).strip()
         }
 
-    # 4. Screen Play: e.g. "play the second song", "play the third video"
+    # 4. Screen Play: e.g. "play the second song", "play the third video", "play any mix", "play mix"
     screen_play_match = re.match(
-        r"^(?:please\s+)?play\s+(?:the\s+)?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|\d+)\s*(video|song|track|item|card|one)$",
+        r"^(?:please\s+)?play\s+(?:the\s+|a\s+|an\s+|any\s+)?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|\d+)?\s*(video|song|track|item|card|one|mix|mixes)$",
         q,
         re.IGNORECASE
     )
     if screen_play_match:
-        ord_val = screen_play_match.group(1).strip()
+        ord_val = (screen_play_match.group(1) or "1").strip()
         item_kind = screen_play_match.group(2).strip()
         return IntentType.SCREEN_PLAY, {"target": f"{ord_val} {item_kind}"}
 
@@ -1304,9 +1414,34 @@ def route_intent(query: str) -> Tuple[str, Dict[str, Any]]:
             if search_target:
                 return IntentType.SYSTEM_YOUTUBE_SEARCH, {"query": search_target}
 
+    # Compound YouTube Screen Play / Click / Open command:
+    # e.g. "open youtube and play the first song", "open you tube and click on the second song", "open youtube and play any mix"
+    compound_yt_match = re.match(
+        r"^(?:please\s+)?open\s+(?:up\s+)?(?:youtube|you\s+tube)\s+(?:and\s+|then\s+)?"
+        r"(?:play\s+|click\s+(?:on\s+)?|select\s+|open\s+)(?:the\s+|a\s+|an\s+|any\s+)?(.+)$",
+        q,
+        re.IGNORECASE,
+    )
+    if compound_yt_match:
+        sub_target = compound_yt_match.group(1).strip()
+        # Check if sub_target refers to an on-screen element (ordinal, mix, song, video, link, result, etc.)
+        is_screen_target = any(
+            re.search(rf"\b{w}\b", sub_target.lower())
+            for w in [
+                "first", "1st", "second", "2nd", "third", "3rd", "fourth", "4th", "fifth", "5th",
+                "sixth", "6th", "seventh", "7th", "eighth", "8th", "ninth", "9th", "tenth", "10th",
+                "top", "one", "two", "three", "four", "song", "video", "track", "mix", "mixes",
+                "link", "result", "tab", "chip"
+            ]
+        ) or bool(re.search(r"^\d+", sub_target))
+        if is_screen_target:
+            return IntentType.SCREEN_PLAY, {"target": sub_target, "open_youtube": True}
+        else:
+            return IntentType.SYSTEM_YOUTUBE_PLAY, {"song": sub_target}
+
     # Compound YouTube Play command: opening the site is part of the play request
     youtube_play_match = re.match(
-        r"^(?:please\s+)?open\s+(?:up\s+)?youtube(?:\s+(?:and|then)\s+)?"
+        r"^(?:please\s+)?open\s+(?:up\s+)?(?:youtube|you\s+tube)(?:\s+(?:and|then)\s+)?"
         r"(?:play\s+(?:a\s+|the\s+)?|playa\s+)(.+)$",
         q,
         re.IGNORECASE,

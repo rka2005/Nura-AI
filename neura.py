@@ -19,7 +19,10 @@ import cv2
 import google.generativeai as genai
 from dotenv import load_dotenv
 from groq import Groq
-import screen_brightness_control as sbc
+try:
+    import screen_brightness_control as sbc
+except Exception:
+    sbc = None
 from ctypes import cast, POINTER
 from comtypes import CLSCTX_ALL
 from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
@@ -49,9 +52,15 @@ from vision.face_recognition import (
 )
 
 CHAT_BRIDGE_FILE = "chat_bridge.json"
-INPUT_BRIDGE_FILE = "input_bridge.json"
+INPUT_BRIDGE_FILE = (
+    os.environ.get("NEURA_TEST_INPUT_BRIDGE", "input_bridge.json")
+    if os.environ.get("NEURA_TEST_MODE") == "1"
+    else "input_bridge.json"
+)
 STATUS_BRIDGE_FILE = "status_bridge.json"
 AUTO_LEARN_BRIDGE_FILE = "auto_learn_bridge.json"
+_SPEAK_LOCK = threading.RLock()
+_BRIDGE_LOCK = threading.RLock()
 load_dotenv()
 groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
@@ -98,51 +107,78 @@ def send_to_frontend(role, message):
         "message": message
     }
 
-    for attempt in range(5):
-        try:
-            if os.path.exists(CHAT_BRIDGE_FILE):
-                with open(CHAT_BRIDGE_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            else:
-                data = []
+    with _BRIDGE_LOCK:
+        for attempt in range(5):
+            temp_bridge_file = f"{CHAT_BRIDGE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                if os.path.exists(CHAT_BRIDGE_FILE):
+                    with open(CHAT_BRIDGE_FILE, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                else:
+                    data = []
 
-            data.append(payload)
+                data.append(payload)
 
-            temp_bridge_file = f"{CHAT_BRIDGE_FILE}.tmp"
-            with open(temp_bridge_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temp_bridge_file, CHAT_BRIDGE_FILE)
-            break
-        except (OSError, PermissionError) as e:
-            if attempt < 4:
-                time.sleep(0.04)
-            else:
+                with open(temp_bridge_file, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temp_bridge_file, CHAT_BRIDGE_FILE)
+                break
+            except (OSError, PermissionError) as e:
+                if os.path.exists(temp_bridge_file):
+                    try:
+                        os.remove(temp_bridge_file)
+                    except Exception:
+                        pass
+                if attempt < 4:
+                    time.sleep(0.04)
+                else:
+                    print("Chat bridge error:", e)
+            except Exception as e:
+                if os.path.exists(temp_bridge_file):
+                    try:
+                        os.remove(temp_bridge_file)
+                    except Exception:
+                        pass
                 print("Chat bridge error:", e)
-        except Exception as e:
-            print("Chat bridge error:", e)
-            break
+                break
 
 def set_status_bridge_field(key: str, value: Any):
     """Safely updates a key in status_bridge.json without disrupting other fields."""
-    try:
-        data = {}
-        if os.path.exists(STATUS_BRIDGE_FILE):
+    with _BRIDGE_LOCK:
+        for attempt in range(4):
+            temp_bridge = f"{STATUS_BRIDGE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
             try:
-                with open(STATUS_BRIDGE_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception:
                 data = {}
-        data[key] = value
-        temp_bridge = f"{STATUS_BRIDGE_FILE}.tmp"
-        with open(temp_bridge, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temp_bridge, STATUS_BRIDGE_FILE)
-    except Exception:
-        pass
+                if os.path.exists(STATUS_BRIDGE_FILE):
+                    try:
+                        with open(STATUS_BRIDGE_FILE, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                    except Exception:
+                        data = {}
+                data[key] = value
+                with open(temp_bridge, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temp_bridge, STATUS_BRIDGE_FILE)
+                break
+            except (OSError, PermissionError):
+                if os.path.exists(temp_bridge):
+                    try:
+                        os.remove(temp_bridge)
+                    except Exception:
+                        pass
+                if attempt < 3:
+                    time.sleep(0.03)
+            except Exception:
+                if os.path.exists(temp_bridge):
+                    try:
+                        os.remove(temp_bridge)
+                    except Exception:
+                        pass
+                break
 
 def load_memory():
     """Load or initialize memory structure via MemoryManager."""
@@ -308,7 +344,7 @@ def _play_sarvam_audio(audio_bytes):
                 pass
 
 def speak(audio):
-    """Speak through Sarvam AI, falling back to Windows TTS."""
+    """Speak through Sarvam AI, falling back to Windows TTS (thread-safe)."""
 
     if audio is None:
         return
@@ -317,73 +353,76 @@ def speak(audio):
     if not text:
         return
 
-    globals()["ASSISTANT_IS_SPEAKING"] = True
+    # Preserve Neura's existing frontend chat integration.
+    send_to_frontend("neura", text)
 
-    try:
-        # Preserve Neura's existing frontend chat integration.
-        send_to_frontend("neura", text)
+    # Headless/Test mode bypass to avoid audio blocking in test runners
+    if os.environ.get("NEURA_TEST_MODE") == "1" or os.environ.get("NEURA_HEADLESS") == "1":
+        print(f"[Neura Voice (Test/Headless)]: {text}", flush=True)
+        return
 
-        # Headless/Test mode bypass to avoid audio blocking in test runners
-        if os.environ.get("NEURA_TEST_MODE") == "1" or os.environ.get("NEURA_HEADLESS") == "1":
-            print(f"[Neura Voice (Test/Headless)]: {text}", flush=True)
-            return
+    # Keep spoken TTS concise so huge Markdown reports don't stall audio playback
+    tts_text = text[:900] if len(text) > 900 else text
 
-        # Prefer Sarvam AI voice.
+    with _SPEAK_LOCK:
+        globals()["ASSISTANT_IS_SPEAKING"] = True
         try:
-            print("[Neura Voice] Generating Sarvam speech...", flush=True)
-
-            audio_bytes = asyncio.run(
-                _generate_sarvam_audio(text)
-            )
-
-            _play_sarvam_audio(audio_bytes)
-
-            print("[Neura Voice] Speech completed.", flush=True)
-            return
-
-        except Exception as exc:
-            print(
-                f"[Sarvam TTS Error] {type(exc).__name__}: {exc}",
-                flush=True,
-            )
-            print(
-                "[Neura Voice] Falling back to Windows speech.",
-                flush=True,
-            )
-
-        # Fallback: your original local TTS.
-        engine = None
-
-        try:
+            # Prefer Sarvam AI voice.
             try:
-                import pythoncom
-                pythoncom.CoInitialize()
-            except Exception:
-                pass
+                print("[Neura Voice] Generating Sarvam speech...", flush=True)
 
-            engine = pyttsx3.init("sapi5")
-            voices = engine.getProperty("voices")
+                audio_bytes = asyncio.run(
+                    _generate_sarvam_audio(tts_text)
+                )
 
-            if len(voices) > 1:
-                engine.setProperty("voice", voices[1].id)
+                _play_sarvam_audio(audio_bytes)
 
-            engine.setProperty("rate", 180)
-            engine.setProperty("volume", 1.0)
+                print("[Neura Voice] Speech completed.", flush=True)
+                return
 
-            engine.say(text)
-            engine.runAndWait()
+            except Exception as exc:
+                print(
+                    f"[Sarvam TTS Error] {type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+                print(
+                    "[Neura Voice] Falling back to Windows speech.",
+                    flush=True,
+                )
 
-        except Exception as exc:
-            print(f"[Windows TTS Error] {exc}", flush=True)
+            # Fallback: local Windows SAPI5 TTS.
+            engine = None
 
-        finally:
-            if engine is not None:
+            try:
                 try:
-                    engine.stop()
+                    import pythoncom
+                    pythoncom.CoInitialize()
                 except Exception:
                     pass
-    finally:
-        globals()["ASSISTANT_IS_SPEAKING"] = False
+
+                engine = pyttsx3.init("sapi5")
+                voices = engine.getProperty("voices")
+
+                if len(voices) > 1:
+                    engine.setProperty("voice", voices[1].id)
+
+                engine.setProperty("rate", 180)
+                engine.setProperty("volume", 1.0)
+
+                engine.say(tts_text)
+                engine.runAndWait()
+
+            except Exception as exc:
+                print(f"[Windows TTS Error] {exc}", flush=True)
+
+            finally:
+                if engine is not None:
+                    try:
+                        engine.stop()
+                    except Exception:
+                        pass
+        finally:
+            globals()["ASSISTANT_IS_SPEAKING"] = False
 
 
 def wishMe():
@@ -496,6 +535,23 @@ def execute_desktop_or_file_intent(intent, metadata, raw_query: str = ""):
     if intent == IntentType.SYSTEM_PERMISSION:
         action = metadata.get("action", "grant")
         perm_type = metadata.get("permission_type")
+
+        # Specific Terminal permission
+        if perm_type == "terminal" or any(p in rq for p in ["terminal access", "terminal permission"]):
+            if action == "revoke" or any(p in rq for p in ["stop", "disable", "revoke", "deny", "no", "without"]):
+                globals()["TERMINAL_ACCESS_ALLOWED"] = False
+                try:
+                    update_preference("terminal_access_allowed", False)
+                except Exception:
+                    pass
+                return True, "Terminal access permission has been revoked, Sir."
+            else:
+                globals()["TERMINAL_ACCESS_ALLOWED"] = True
+                try:
+                    update_preference("terminal_access_allowed", True)
+                except Exception:
+                    pass
+                return True, "Terminal access permission has been granted, Sir. Dynamic test suites and debugging commands will be executed in live terminal."
 
         # Specific Email & Messaging permission
         if perm_type == "email_messaging" or any(p in rq for p in ["email", "message", "whatsapp"]):
@@ -673,6 +729,8 @@ def execute_screen_vision_intent(intent, metadata, raw_query: str = ""):
         target = metadata.get("target", "")
         if "link" in target.lower():
             success, msg = desktop_ctrl.click_link(target)
+        elif any(w in target.lower() for w in ["video", "song", "track", "mix"]):
+            success, msg = desktop_ctrl.screen_open_target(target)
         else:
             success, msg = desktop_ctrl.screen_click_target(target)
         return True, f"{perm_prefix}{msg}"
@@ -687,6 +745,9 @@ def execute_screen_vision_intent(intent, metadata, raw_query: str = ""):
 
     elif intent == IntentType.SCREEN_PLAY:
         target = metadata.get("target", "")
+        open_yt = metadata.get("open_youtube", False)
+        if open_yt or "youtube" in raw_query.lower() or "you tube" in raw_query.lower():
+            desktop_ctrl.ensure_youtube_open()
         success, msg = desktop_ctrl.screen_open_target(target)
         return True, f"{perm_prefix}{msg}"
 
@@ -924,42 +985,61 @@ def execute_notification_intent(intent, metadata, raw_query: str = ""):
 def classify_terminal_permission_reply(reply: str) -> Optional[bool]:
     """
     Classifies user reply for terminal permission into:
-    - True ('yes'): user allows terminal access (e.g. 'yes', 'yes access the terminal', 'ok, access the terminal', 'allow')
+    - True ('yes'): user allows terminal access (e.g. 'yes', 'granted', 'terminal access is granted', 'allow')
     - False ('no'): user denies terminal access (e.g. 'no', 'don't access the terminal', 'deny', 'without terminal')
     - None: unnecessary or ambiguous answer requiring clarification.
     """
     if not reply:
         return None
-    r = reply.strip().lower().replace(",", " ").replace(".", " ")
+    r = reply.strip().lower().replace(",", " ").replace(".", " ").replace("!", " ")
     r = " ".join(r.split())
 
     # 1. Negative / Denial indicators (checked first to prevent false positive on compound phrases like "no access")
-    no_indicators = [
-        "no", "nope", "nah", "deny", "disallow", "cancel", "skip", "negative", "reject"
+    no_indicators = {
+        "no", "nope", "nah", "deny", "denied", "disallow", "cancel", "skip", "negative", "reject"
+    }
+    negation_phrases = [
+        "no access", "deny access", "don't access", "dont access", "do not access",
+        "without terminal", "no terminal", "deny permission", "don't allow", "dont allow",
+        "do not allow", "access denied", "access is denied", "not granted", "not allowed",
+        "skip terminal", "terminal denied", "terminal access denied", "terminal is denied",
+        "permission denied", "permission is denied", "is not granted", "terminal not granted"
     ]
+
     is_negation = (
         r in no_indicators
-        or any(r.startswith(p) for p in ["no ", "nope ", "deny ", "don't ", "dont ", "do not "])
-        or any(p in r for p in [
-            "no access", "deny access", "don't access", "dont access", "do not access",
-            "without terminal", "no terminal", "deny permission", "don't allow", "dont allow",
-            "do not allow", "access denied", "not granted", "not allowed", "skip terminal"
-        ])
+        or any(r.startswith(p) for p in ["no ", "nope ", "deny ", "denied ", "don't ", "dont ", "do not "])
+        or any(p in r for p in negation_phrases)
     )
     if is_negation:
         return False
 
     # 2. Affirmative / Granting indicators
+    affirmative_exact = {
+        "yes", "yeah", "yep", "yup", "sure", "allow", "allowed", "grant", "granted",
+        "ok", "okay", "proceed", "confirm", "confirmed", "fine", "go ahead"
+    }
+    affirmative_prefixes = [
+        "yes ", "yeah ", "yep ", "sure ", "allow ", "allowed ", "grant ", "granted ",
+        "ok ", "okay ", "proceed ", "confirm "
+    ]
+    affirmative_phrases = [
+        "access the terminal", "access terminal", "use terminal", "allow terminal",
+        "grant terminal", "give terminal", "terminal access", "terminal permission",
+        "allow access", "grant access", "give access", "proceed with terminal", "run in terminal",
+        "yes access", "ok access", "okay access", "sure access", "access is granted",
+        "access granted", "permission is granted", "permission granted", "terminal is granted",
+        "terminal granted", "terminal access is granted", "terminal access granted",
+        "terminal permission is granted", "terminal permission granted", "terminal access allowed",
+        "terminal access is allowed", "terminal allowed", "grant it", "allow it"
+    ]
+
     is_affirmative = (
-        r in ["yes", "yeah", "yep", "yup", "sure", "allow", "grant", "ok", "okay", "proceed"]
-        or any(r.startswith(p) for p in ["yes ", "yeah ", "yep ", "sure ", "allow ", "grant ", "ok ", "okay "])
-        or any(p in r for p in [
-            "access the terminal", "access terminal", "use terminal", "allow terminal",
-            "grant terminal", "give terminal", "terminal access", "terminal permission",
-            "allow access", "grant access", "proceed with terminal", "run in terminal",
-            "yes access", "ok access", "okay access", "sure access"
-        ])
-        or (any(w in r for w in ["ok", "okay", "sure", "yes", "allow"]) and "terminal" in r)
+        r in affirmative_exact
+        or any(r.startswith(p) for p in affirmative_prefixes)
+        or any(p in r for p in affirmative_phrases)
+        or ("granted" in r and not is_negation)
+        or (any(w in r for w in ["ok", "okay", "sure", "yes", "allow", "grant", "granted", "give"]) and any(t in r for t in ["terminal", "access", "permission"]))
     )
     if is_affirmative:
         return True
@@ -976,10 +1056,19 @@ def prompt_user_for_terminal_permission(target_desc: str, timeout: float = 10.0,
     If no reply is received after 3 attempts, defaults to 'no' (False) and proceeds.
     """
     import sys
-    is_test_env = (
-        "unittest" in sys.modules
-        or os.environ.get("NEURA_TEST_MODE") == "1"
-    )
+    def _is_automated_test_env():
+        if os.environ.get("NEURA_TEST_MODE") == "1" or os.environ.get("NEURA_HEADLESS") == "1":
+            return True
+        main_mod = sys.modules.get("__main__")
+        if main_mod and getattr(main_mod, "__file__", None):
+            base = os.path.basename(main_mod.__file__).lower()
+            if base.startswith("test_") or base.endswith("_test.py"):
+                return True
+        if any("unittest" in arg.lower() or "pytest" in arg.lower() for arg in sys.argv):
+            return True
+        return False
+
+    is_test_env = _is_automated_test_env()
 
     for attempt in range(1, max_retries + 1):
         if attempt == 1:
@@ -1010,7 +1099,7 @@ def prompt_user_for_terminal_permission(target_desc: str, timeout: float = 10.0,
         send_to_frontend("neura", frontend_card)
         speak(spoken_prompt)
 
-        # In unit tests, check input bridge right away
+        # In automated test runners, check input bridge for mock inputs right away
         if is_test_env:
             quick_cmd = check_input_bridge()
             if quick_cmd:
@@ -1019,6 +1108,9 @@ def prompt_user_for_terminal_permission(target_desc: str, timeout: float = 10.0,
                     return True
                 elif decision is False:
                     return False
+                else:
+                    # Ambiguous command: proceed to next attempt in test loop
+                    continue
             else:
                 # Fast fallback for automated test runs without inputs: safe default False
                 return False
@@ -1121,6 +1213,34 @@ def execute_agent_intent(intent, metadata, raw_query: str = ""):
     orch = get_orchestrator()
     orch.screen_agent.set_permission(SCREEN_ACCESS_ALLOWED)
     orch.assign_agents_for_intent(intent, metadata, raw_query)
+
+    if intent == IntentType.AGENT_PROJECT_TEST_COMMANDS:
+        target_name = metadata.get("target_name")
+        from_screen = bool(metadata.get("from_screen", False))
+        res = orch.suggest_project_test_commands(target_name=target_name, from_screen=from_screen)
+        full_report = res.get("full_report")
+        if full_report:
+            send_to_frontend("neura", full_report)
+        summary = res.get("summary") or "Generated terminal test commands for your project, Sir."
+        orch.memory_agent.record_task_success(raw_query, str(intent), summary)
+        return True, summary
+
+    if intent == IntentType.AGENT_PROJECT_FIND_BUGS:
+        target_type = metadata.get("target_type", "project")
+        target_name = metadata.get("target_name")
+        from_screen = bool(metadata.get("from_screen", False))
+        target_file = target_name if target_type == "file" else None
+        res = orch.find_project_bugs(
+            target_name=None if target_type == "file" else target_name,
+            target_file=target_file,
+            from_screen=from_screen,
+        )
+        full_report = res.get("full_report")
+        if full_report:
+            send_to_frontend("neura", full_report)
+        summary = res.get("summary") or "Completed bug analysis for your project, Sir."
+        orch.memory_agent.record_task_success(raw_query, str(intent), summary)
+        return True, summary
 
     if intent == IntentType.AGENT_PROJECT_TEST:
         target_type = metadata.get("target_type", "project")
@@ -1631,6 +1751,46 @@ def ask_neura(user_message):
                         speak(res)
                         return res
 
+                # 4.8. Local Ollama (gemma3:4b) Deep Context Understanding for ambiguous project/bug/command phrasing
+                if any(k in um_lower for k in ["project", "bug", "bugs", "command", "commands", "terminal", "opened", "broken", "crash", "failing"]):
+                    try:
+                        from brain.conversation import understand_user_intent_and_context
+                        ai_ctx = understand_user_intent_and_context(user_message_clean, memory_mgr)
+                        if ai_ctx and isinstance(ai_ctx, dict):
+                            ai_intent = str(ai_ctx.get("intent", "")).upper()
+                            ai_proj = ai_ctx.get("target_project")
+                            use_opened = bool(ai_ctx.get("use_current_opened_project", False))
+                            if ai_intent == "TEST_COMMANDS" or ai_ctx.get("wants_terminal_commands"):
+                                handled_ai, res_ai = execute_agent_intent(
+                                    IntentType.AGENT_PROJECT_TEST_COMMANDS,
+                                    {
+                                        "target_type": "named_project" if ai_proj else ("screen" if use_opened else "project"),
+                                        "target_name": ai_proj or ("screen_project" if use_opened else "current_project"),
+                                        "from_screen": use_opened,
+                                    },
+                                    user_message_clean,
+                                )
+                                if handled_ai:
+                                    speak(res_ai)
+                                    remember_interaction(user_message_clean, res_ai)
+                                    return res_ai
+                            elif ai_intent == "FIND_BUGS" or ai_ctx.get("wants_bug_analysis"):
+                                handled_ai, res_ai = execute_agent_intent(
+                                    IntentType.AGENT_PROJECT_FIND_BUGS,
+                                    {
+                                        "target_type": "named_project" if ai_proj else ("screen" if use_opened else "project"),
+                                        "target_name": ai_proj or ("screen_project" if use_opened else "current_project"),
+                                        "from_screen": use_opened,
+                                    },
+                                    user_message_clean,
+                                )
+                                if handled_ai:
+                                    speak(res_ai)
+                                    remember_interaction(user_message_clean, res_ai)
+                                    return res_ai
+                    except Exception:
+                        pass
+
                 # 5. Fallback to Brain LLM for natural human conversations and reasoning
                 response = generate_ai_response(user_message_clean, memory_mgr)
                 print(f"{IDENTITY['name']}: {response}")
@@ -1686,23 +1846,34 @@ def check_input_bridge() -> str:
     """Checks and pops any pending user commands from input_bridge.json."""
     if not os.path.exists(INPUT_BRIDGE_FILE):
         return ""
-    try:
-        with open(INPUT_BRIDGE_FILE, "r", encoding="utf-8") as f:
-            cmds = json.load(f)
-        if isinstance(cmds, list) and cmds:
-            next_cmd = cmds.pop(0)
-            temp_file = f"{INPUT_BRIDGE_FILE}.tmp"
-            with open(temp_file, "w", encoding="utf-8") as f:
-                json.dump(cmds, f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temp_file, INPUT_BRIDGE_FILE)
-            if next_cmd and next_cmd.strip():
-                clean = next_cmd.strip()
-                print(f"[Input Bridge] Processing queued GUI command: '{clean}'")
-                return clean.lower()
-    except Exception:
-        pass
+    with _BRIDGE_LOCK:
+        temp_file = f"{INPUT_BRIDGE_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(INPUT_BRIDGE_FILE, "r", encoding="utf-8") as f:
+                cmds = json.load(f)
+            if isinstance(cmds, list) and cmds:
+                next_cmd = cmds.pop(0)
+                with open(temp_file, "w", encoding="utf-8") as f:
+                    json.dump(cmds, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                for attempt in range(4):
+                    try:
+                        os.replace(temp_file, INPUT_BRIDGE_FILE)
+                        break
+                    except (OSError, PermissionError):
+                        if attempt < 3:
+                            time.sleep(0.03)
+                if next_cmd and next_cmd.strip():
+                    clean = next_cmd.strip()
+                    print(f"[Input Bridge] Processing queued GUI command: '{clean}'")
+                    return clean.lower()
+        except Exception:
+            if os.path.exists(temp_file):
+                try:
+                    os.remove(temp_file)
+                except Exception:
+                    pass
     return ""
 
 def takeCommand():
@@ -3117,6 +3288,24 @@ def detect_media_activity():
 
 
 
+def is_assistant_exit_command(query_text: str) -> bool:
+    """Strictly detects genuine assistant exit commands without matching words like 'exit code'."""
+    q = (query_text or "").strip().lower()
+    if not q:
+        return False
+    # Never treat diagnostic/testing phrases like "exit code" or "exit status" as shutdown
+    if any(fp in q for fp in ["exit code", "exit status", "exit value", "quit testing", "exit workspace", "exit office"]):
+        return False
+    exact_exits = {
+        "exit", "quit", "bye", "goodbye", "good bye", "good night", "goodnight",
+        "exit neura", "quit neura", "quit assistant", "bye neura", "goodbye neura",
+        "ok quit now", "quit now", "exit now", "stop neura", "shutdown neura"
+    }
+    if q in exact_exits:
+        return True
+    return bool(re.match(r"^(?:ok(?:ay)?\s+)?(?:please\s+)?(?:good\s*bye|goodbye|bye|exit|quit|good\s*night)(?:\s+(?:now|neura|assistant|please))?$", q))
+
+
 if __name__ == "__main__":
 
     # ---------- RESET CHAT SESSION ----------
@@ -3126,6 +3315,15 @@ if __name__ == "__main__":
     # Print startup banner once
     art = text2art("Neura", font='block', chr_ignore=True)
     print("\n" + art + "\n")
+    try:
+        from brain.ollama_client import get_ollama_client
+        _ol = get_ollama_client()
+        if _ol.is_available(force_check=True):
+            print(f"🧠 [Ollama Ready] Local model '{_ol.model}' active at {_ol.base_url}")
+        else:
+            print(f"⚠️ [Ollama Note] Local model '{_ol.model}' not reachable yet ({_ol._last_error}); cloud fallback ready.")
+    except Exception as _ol_err:
+        print(f"[Ollama Init Note]: {_ol_err}")
     wishMe()
     wishtime()
     analyze_memory_on_start()
@@ -3151,6 +3349,7 @@ if __name__ == "__main__":
     reminder_thread.start()
 
     while True:
+      try:
         # Check proactive announcements from background agents
         try:
             announcements = agent_orchestrator.get_proactive_announcements()
@@ -3168,7 +3367,7 @@ if __name__ == "__main__":
         # Parallel Context Memory Analysis & Routing
         agent_orchestrator.memory_agent.record_incoming_command_parallel(query)
 
-        if 'good bye' in query or 'goodbye' in query or 'exit' in query or 'bye' in query or "quit" in query or "good night" in query:
+        if is_assistant_exit_command(query):
             speak("Goodbye Sir!")
             break
 
@@ -3301,7 +3500,7 @@ if __name__ == "__main__":
             if clean_q:
                 safe_search_lookup(clean_q)
 
-        elif 'search' in query or 'find' in query:
+        elif (re.search(r"\b(?:search|find)\b", query) and not any(k in query for k in ["project", "bug", "bugs", "defect", "error", "errors", "command", "commands", "opened", "codebase", "code"])):
             if 'youtube' in query:
                 yt_term = query
                 for prefix in [
@@ -3354,7 +3553,7 @@ if __name__ == "__main__":
                 speak("Sorry, I couldn't understand the location you mentioned.")
 
 
-        elif 'open' in query:
+        elif re.search(r"\bopen\b", query) and not any(k in query for k in ["opened", "project", "bug", "bugs", "command", "commands"]):
             app_name = query.split('open', 1)[1].strip()
 
             if app_name:
@@ -3662,3 +3861,11 @@ if __name__ == "__main__":
         
         else:
             ask_neura(query)
+      except KeyboardInterrupt:
+        print("\n[Neura] Interrupted by user. Exiting cleanly.")
+        break
+      except Exception as loop_err:
+        import traceback
+        print(f"⚠️ [Neura Main Loop Guard] Recovered from unexpected error without stopping backend: {loop_err}")
+        traceback.print_exc()
+        time.sleep(0.25)

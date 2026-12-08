@@ -161,8 +161,102 @@ def test_youtube_semantics():
     assert "Rimjhim E Dhara Te" in vid2["text"], f"Second video should be title, got: {vid2['text']}"
     print(f"  [PASS] Video #2 Title correctly selected: '{vid2['text'][:45]}'")
 
-    print("\nALL SEMANTIC LAYOUT & CLICK TARGETING TESTS PASSED!")
+def test_youtube_create_rejection_and_mixes():
+    print("=" * 60)
+    print("  TEST 3: YOUTUBE + CREATE REJECTION & MIX PLAYBACK")
+    print("=" * 60)
+
+    vision = ScreenVision(test_mode=True)
+    vision.current_screen_context = {"window_title": "YouTube - Brave", "page_type": "youtube"}
+    screen_w, screen_h = 1920, 1080
+
+    mock_elements = [
+        # + Create button and UI header noise at the top
+        {"id": 1, "type": "button", "text": "+ Create", "bbox": [1550, 150, 1650, 180], "center": [1600, 165], "confidence": 0.98, "width": 100, "height": 30},
+        {"id": 2, "type": "button", "text": "Notifications", "bbox": [1680, 150, 1750, 180], "center": [1715, 165], "confidence": 0.98, "width": 70, "height": 30},
+
+        # Filter chips
+        {"id": 3, "type": "text", "text": "All", "bbox": [250, 100, 290, 125], "center": [270, 112], "confidence": 0.95, "width": 40, "height": 25},
+        {"id": 4, "type": "text", "text": "Mixes", "bbox": [310, 100, 370, 125], "center": [340, 112], "confidence": 0.95, "width": 60, "height": 25},
+
+        # Video Card 1: Mix
+        {"id": 5, "type": "text", "text": "Mix - Top Romantic Hits 2026", "bbox": [300, 220, 800, 250], "center": [550, 235], "confidence": 0.95, "width": 500, "height": 30},
+        {"id": 6, "type": "metadata", "text": "YouTube Mix • 50+ tracks", "bbox": [300, 255, 600, 275], "center": [450, 265], "confidence": 0.95, "width": 300, "height": 20},
+
+        # Video Card 2: Song
+        {"id": 7, "type": "text", "text": "Arijit Singh Live Concert - Best Melodies", "bbox": [300, 360, 850, 390], "center": [575, 375], "confidence": 0.95, "width": 550, "height": 30},
+        {"id": 8, "type": "metadata", "text": "15M views • 2 months ago", "bbox": [300, 395, 600, 415], "center": [450, 405], "confidence": 0.95, "width": 300, "height": 20},
+    ]
+
+    # Verify '+ Create' is NEVER selected as first song
+    song1 = vision.find_target("first song", screen_elements=mock_elements)
+    assert song1 is not None, "Failed to find first song"
+    assert "+ Create" not in song1["text"], f"CRITICAL: '+ Create' was mistakenly selected: {song1['text']}"
+    assert "Mix - Top Romantic" in song1["text"] or "Arijit Singh" in song1["text"], f"Unexpected target: {song1['text']}"
+    print(f"  [PASS] '+ Create' rejected, first song correctly targeted: '{song1['text']}'")
+
+    # Verify 'any mix' correctly targets the Mix card
+    mix_target = vision.find_target("any mix", screen_elements=mock_elements)
+    assert mix_target is not None, "Failed to find any mix"
+    assert "Mix" in mix_target["text"], f"Expected mix card, got: {mix_target['text']}"
+    print(f"  [PASS] 'any mix' correctly targets mix card: '{mix_target['text']}'")
+
+    # Verify verified cursor movement and click execution
+    res, msg = vision.click_target(mix_target)
+    assert res is True, "click_target failed"
+    assert "Located and verified cursor on 'Mix - Top Romantic" in msg, f"Unexpected click message: {msg}"
+    print(f"  [PASS] Cursor verified position and execution confirmed: {msg}")
+
+def test_google_links_and_compound_intents():
+    print("=" * 60)
+    print("  TEST 4: GOOGLE SEARCH RESULT LINKS & COMPOUND INTENTS")
+    print("=" * 60)
+
+    from brain.intent_router import route_intent, IntentType
+
+    # 1. Test intent router compound query handling
+    r1 = route_intent("open you tube and play the first song")
+    assert r1[0] == IntentType.SCREEN_PLAY and r1[1].get("open_youtube"), f"Failed r1: {r1}"
+    print(f"  [PASS] Compound 'open you tube and play first song' -> {r1}")
+
+    r2 = route_intent("open youtube and click on the first song")
+    assert r2[0] == IntentType.SCREEN_PLAY and r2[1].get("open_youtube"), f"Failed r2: {r2}"
+    print(f"  [PASS] Compound 'open youtube and click on first song' -> {r2}")
+
+    r3 = route_intent("open youtube and play any mix")
+    assert r3[0] == IntentType.SCREEN_PLAY and r3[1].get("open_youtube"), f"Failed r3: {r3}"
+    print(f"  [PASS] Compound 'open youtube and play any mix' -> {r3}")
+
+    r4 = route_intent("click on any link or tab on the search result")
+    assert r4[0] == IntentType.SCREEN_CLICK, f"Failed r4: {r4}"
+    print(f"  [PASS] Search result click query -> {r4}")
+
+    # 2. Test ScreenVision targeting for 'any link or tab on the search result'
+    vision = ScreenVision(test_mode=True)
+    vision.current_screen_context = {"window_title": "Google Search - Brave", "page_type": "google_search"}
+
+    elements = [
+        {"id": 1, "type": "text", "text": "Google", "bbox": [150, 85, 230, 115], "center": [190, 100], "confidence": 0.95, "width": 80, "height": 30},
+        {"id": 2, "type": "text", "text": "Images", "bbox": [270, 135, 330, 155], "center": [300, 145], "confidence": 0.95, "width": 60, "height": 20},
+        {"id": 3, "type": "text", "text": "Python Software Foundation Official Site", "bbox": [150, 235, 650, 260], "center": [400, 247], "confidence": 0.95, "width": 500, "height": 25},
+        {"id": 4, "type": "text", "text": "The official home of the Python Programming Language.", "bbox": [150, 265, 750, 290], "center": [450, 277], "confidence": 0.95, "width": 600, "height": 25},
+    ]
+
+    link_target = vision.find_target("click on any link or tab on the search result", screen_elements=elements)
+    assert link_target is not None, "Failed to find search result link"
+    assert "Python Software Foundation" in link_target["text"], f"Expected Python link, got: {link_target['text']}"
+    print(f"  [PASS] Search result link correctly resolved: '{link_target['text']}'")
+
+    tab_target = vision.find_target("click on images tab", screen_elements=elements)
+    assert tab_target is not None and "Images" in tab_target["text"], f"Expected Images tab, got: {tab_target['text']}"
+    print(f"  [PASS] Search result tab correctly resolved: '{tab_target['text']}'")
 
 if __name__ == "__main__":
     test_google_search_semantics()
     test_youtube_semantics()
+    test_youtube_create_rejection_and_mixes()
+    test_google_links_and_compound_intents()
+    print("\n" + "=" * 60)
+    print("  ALL SCREEN VISION & DESKTOP INTERACTION TESTS PASSED!")
+    print("=" * 60)
+

@@ -52,8 +52,31 @@ class AIProviderDiscovery:
         gemini_key = bool(os.getenv("GEMINI_API_KEY", "").strip(" \"'"))
         groq_key = bool(os.getenv("GROQ_API_KEY", "").strip(" \"'"))
         sarvam_key = bool(os.getenv("SARVAM_API_KEY", "").strip(" \"'"))
+        ollama_model_name = os.getenv("OLLAMA_MODEL", "gemma3:4b").strip()
+        ollama_available = False
+        try:
+            from brain.ollama_client import get_ollama_client
+            ollama_available = get_ollama_client().is_available()
+        except Exception:
+            ollama_available = False
 
         models = [
+            # Local Ollama Gemma 3 4B (Primary Local Conversational & Context Model)
+            ModelCatalogItem(
+                model_id=ollama_model_name,
+                provider="ollama",
+                display_name=f"Ollama {ollama_model_name} (Local)",
+                modality=["text", "code"],
+                context_window=131072,
+                cost_per_1m_input_usd=0.0,
+                cost_per_1m_output_usd=0.0,
+                rate_limit_rpm=9999,
+                rate_limit_tpm=9999999,
+                license_type="open_weights_local",
+                requires_api_key=False,
+                auth_env_var="OLLAMA_BASE_URL",
+                is_available=ollama_available
+            ),
             # Google Gemini Official Models
             ModelCatalogItem(
                 model_id="gemini-2.5-flash",
